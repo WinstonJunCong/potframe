@@ -3,6 +3,17 @@
 Copies one file from one PC to another with [Iroh](https://www.iroh.computer/),
 using a ticket. Mini project 3 of the PotFrame learning path.
 
+## Download
+
+Ready-made programs are attached to each release on the repository's Releases page:
+
+- Windows: `potframe-send-windows-x86_64.exe`
+- Linux (x86-64): `potframe-send-linux-x86_64.tar.gz`, then `tar -xzf` it
+
+No Rust needed. On first run, allow the program through the firewall (both PCs), or the connection cannot be made. Windows SmartScreen may warn that the program is from an unknown publisher: choose "More info", then "Run anyway".
+
+## Build it yourself
+
 On the PC that has the file:
 
 ```
