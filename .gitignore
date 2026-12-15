@@ -1,0 +1,11 @@
+# Rust build output (any crate folder)
+target/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea/
+.vscode/
+*.swp
