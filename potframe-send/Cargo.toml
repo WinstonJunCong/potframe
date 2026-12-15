@@ -1,0 +1,13 @@
+[package]
+name = "potframe-send"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iroh = "1.7.0"
+iroh-blobs = "0.105.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+
+[dev-dependencies]
+blake3 = "1.8.9"
+tempfile = "3.27.0"
