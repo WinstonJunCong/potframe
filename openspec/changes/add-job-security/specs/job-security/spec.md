@@ -33,16 +33,20 @@ When Blender's log shows that a script was blocked, the worker SHALL record a wa
 - **WHEN** a driver uses a simple expression such as `frame * 0.1`
 - **THEN** it works as normal and produces no warning
 
-### Requirement: Blocked scripts can fail the job (opt-in)
-PotFrame SHALL offer a setting, off by default, that fails a job when a script in its scene was blocked. With the setting on, the job SHALL fail before the real frames start, and the submitter SHALL be told which script was blocked so they can fix their own scene. With the setting off, the warning above applies and the job continues.
+### Requirement: A worker's owner can refuse scenes with blocked scripts (opt-in)
+Each worker SHALL have a setting, owned by that worker's owner and off by default, that makes the worker refuse a job when a script in its scene was blocked. The setting SHALL NOT be a team-wide or per-job setting. With the setting on, the worker SHALL stop work on that job before real frames start on this PC, and the submitter SHALL be told which script was blocked and which worker refused, so they can fix their own scene. Other workers, whose setting is off, SHALL continue the job and show the warning above. With the setting off, the worker continues with the warning only.
 
 #### Scenario: Setting on
-- **WHEN** the setting is on and a test frame shows a blocked driver script
-- **THEN** the job fails before real frames start and the submitter sees the script's name
+- **WHEN** a worker's owner has the setting on and a test frame shows a blocked driver script
+- **THEN** that worker does not render the job's real frames, and the submitter sees the script's name and that this worker refused
 
 #### Scenario: Setting off
-- **WHEN** the setting is off and a script is blocked
-- **THEN** the job continues with the warning only
+- **WHEN** a worker's setting is off and a script is blocked
+- **THEN** the worker continues with the warning only
+
+#### Scenario: Workers differ
+- **WHEN** one worker has the setting on and another has it off
+- **THEN** the first refuses the job and the second renders it, and the submitter sees both outcomes
 
 ### Requirement: Only invited team members can send jobs
 A worker SHALL accept jobs only from PCs that joined its team with a valid invite. Each PC SHALL have its own key. An invite code SHALL expire, and any team member SHALL be able to remove a PC from the team.
