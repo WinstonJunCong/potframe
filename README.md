@@ -21,6 +21,7 @@ Each folder is a separate small Rust program with its own README.
 | [`potframe-hash`](potframe-hash) | Prints a BLAKE3 content hash for every file in a folder, as JSON. |
 | [`potframe-render`](potframe-render) | Renders one frame of a `.blend` file with headless Blender, shows progress and checks the frame was written. |
 | [`potframe-send`](potframe-send) | Copies one file from one PC to another with a ticket, using Iroh. By default it uses Iroh's public relay and discovery servers. |
+| [`potframe-team`](potframe-team) | Creates a team of PCs: join with an invite code, see who is in the team and who is online. |
 
 ## Try it
 
