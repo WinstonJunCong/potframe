@@ -1,59 +1,19 @@
 name: release
 
-# Only on version tags (v0.1.0) or a manual start (Actions tab, "Run workflow",
-# pick a branch). A manual start builds and tests but publishes nothing.
+# Only on version tags (v0.1.0). Runs build.yml first; if every build and test
+# passes, publishes its four files on a GitHub Release.
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-22.04]
-        program: [potframe-send, potframe-team]
-        include:
-          # Per system. Link the C runtime into the .exe so no Visual C++ install is needed.
-          - os: windows-latest
-            suffix: windows-x86_64.exe
-            rustflags: "-C target-feature=+crt-static"
-          # Older Ubuntu = older glibc = runs on more Linux distributions.
-          - os: ubuntu-22.04
-            suffix: linux-x86_64.tar.gz
-            rustflags: ""
-    runs-on: ${{ matrix.os }}
-    env:
-      RUSTFLAGS: ${{ matrix.rustflags }}
-      FILE: ${{ matrix.program }}-${{ matrix.suffix }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: ${{ matrix.program }}
-    steps:
-      - uses: actions/checkout@v4
-      # --locked: use exactly the dependency versions in Cargo.lock.
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
-      - name: Package
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/release/${{ matrix.program }}.exe" "../$FILE"
-          else
-            # tar keeps the executable permission, which a plain upload would lose
-            tar -C target/release -czf "../$FILE" "${{ matrix.program }}"
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.FILE }}
-          path: ${{ env.FILE }}
+    uses: ./.github/workflows/build.yml
 
   publish:
-    # Only for tags, and only if every build and test run passed.
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
     permissions:

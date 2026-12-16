@@ -2,22 +2,22 @@
 
 ## Why
 
-Testing `potframe-team` on two PCs means installing Rust on both. GitHub can build the programs instead, on any branch, and hand over downloadable files.
+Testing `potframe-team` on two PCs means installing Rust on both. GitHub can build the programs instead and hand over downloadable files. The single `release` workflow also made a poor name for something that builds on every branch, and a broken build should show on a pull request before merging.
 
 ## What Changes
 
-- The release workflow builds `potframe-team` as well as `potframe-send`, for Windows and Linux.
-- A manual start on any branch keeps all four files as run artifacts, without creating a release. (Manual starts already exist; this extends them to the new program.)
-- Version tags publish both programs on the release, four files in total.
+- Split the workflow in two. `build.yml` builds and tests `potframe-send` and `potframe-team` for Windows and Linux and keeps the four files as artifacts. It runs on pull requests, pushes to `main`, and by hand on any branch, and can be called by other workflows.
+- `release.yml` runs only on version tags, calls `build.yml`, then publishes the four files on the GitHub Release.
 
 ## Capabilities
 
 ### New Capabilities
 
 ### Modified Capabilities
-- `release-binaries`: more than one program is built and published.
+- `release-binaries`: builds run on pull requests and by hand; more than one program is built; publishing stays tag-only.
 
 ## Impact
 
-- Changes `.github/workflows/release.yml` (a program dimension in the build matrix).
-- The workflow file is read from the branch that is started, so a branch needs this change to be built by hand.
+- Replaces `.github/workflows/release.yml` with `build.yml` plus a smaller `release.yml`.
+- Free on a public repository; each pull request now runs four builds, a few minutes each.
+- The workflow file is read from the branch that is started, so a branch needs this change to build `potframe-team`.
