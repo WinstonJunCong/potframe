@@ -32,7 +32,7 @@ cd potframe-hash
 cargo run --release -- path/to/folder
 ```
 
-Prebuilt `potframe-send` programs for Windows and Linux are published on the Releases page when a version is tagged. `potframe-render` also needs Blender installed.
+Prebuilt `potframe-send` and `potframe-team` programs for Windows and Linux are published on the Releases page when a version is tagged. To get them from any branch without a release: Actions tab, `release`, Run workflow, pick the branch, then download the files from the finished run. `potframe-render` also needs Blender installed.
 
 ## How development works
 

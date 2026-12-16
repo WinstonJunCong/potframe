@@ -1,7 +1,7 @@
 name: release
 
-# Only on version tags (v0.1.0) or a manual start. A manual start builds and
-# tests but publishes nothing.
+# Only on version tags (v0.1.0) or a manual start (Actions tab, "Run workflow",
+# pick a branch). A manual start builds and tests but publishes nothing.
 on:
   push:
     tags: ["v*"]
@@ -14,22 +14,25 @@ jobs:
   build:
     strategy:
       matrix:
+        os: [windows-latest, ubuntu-22.04]
+        program: [potframe-send, potframe-team]
         include:
+          # Per system. Link the C runtime into the .exe so no Visual C++ install is needed.
           - os: windows-latest
-            file: potframe-send-windows-x86_64.exe
-            # Link the C runtime into the .exe so no Visual C++ install is needed.
+            suffix: windows-x86_64.exe
             rustflags: "-C target-feature=+crt-static"
           # Older Ubuntu = older glibc = runs on more Linux distributions.
           - os: ubuntu-22.04
-            file: potframe-send-linux-x86_64.tar.gz
+            suffix: linux-x86_64.tar.gz
             rustflags: ""
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      FILE: ${{ matrix.program }}-${{ matrix.suffix }}
     defaults:
       run:
         shell: bash
-        working-directory: potframe-send
+        working-directory: ${{ matrix.program }}
     steps:
       - uses: actions/checkout@v4
       # --locked: use exactly the dependency versions in Cargo.lock.
@@ -38,18 +41,18 @@ jobs:
       - name: Package
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
-            cp target/release/potframe-send.exe "../${{ matrix.file }}"
+            cp "target/release/${{ matrix.program }}.exe" "../$FILE"
           else
             # tar keeps the executable permission, which a plain upload would lose
-            tar -C target/release -czf "../${{ matrix.file }}" potframe-send
+            tar -C target/release -czf "../$FILE" "${{ matrix.program }}"
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.file }}
-          path: ${{ matrix.file }}
+          name: ${{ env.FILE }}
+          path: ${{ env.FILE }}
 
   publish:
-    # Only for tags, and only if both builds and test runs passed.
+    # Only for tags, and only if every build and test run passed.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
