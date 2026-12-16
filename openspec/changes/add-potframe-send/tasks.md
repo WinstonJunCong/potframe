@@ -13,4 +13,4 @@
 
 ## 4. Final check
 - [x] 4.1 `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, `openspec validate add-potframe-send` clean.
-- [ ] 4.2 Manual: send a file between two different PCs on the same home network, then (optional) across networks. Record the result in the PR.
+- [x] 4.2 Manual: send a file between two different PCs on the same home network, then (optional) across networks. Record the result in the PR. Result (reported by the owner): Windows sender running the release `.exe`, Linux receiver, SHA-256 of both files matched, 216,660 bytes.
