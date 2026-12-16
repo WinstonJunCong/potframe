@@ -4,6 +4,8 @@
 
 Requirements are in `specs/job-security/spec.md` (v1) and `specs/render-hardening/spec.md` (planned after v1). The architecture plan's row "A .blend can run code" names the mitigations; the row "Different GPUs" describes the test-frame check; the row "Invite code leaks" gives invite expiry, per-PC keys and member removal. The worker does not exist yet, so this change fixes behaviour only.
 
+Product framing, as the owner puts it: "imitate what a aws deadline can do but on lite mode". That is a small, trust-based farm for a handful of artists, not a managed cloud service, which is why identity is invite-based and there is no central server to administer.
+
 ## Goals / Non-Goals
 
 **Goals:** a worker never runs Python from a scene it received; it knows who sent each job; silent wrong renders are surfaced.
@@ -34,7 +36,11 @@ Reproduce: make a scene with a text block (Register on) and a driver using a Pyt
 - **Blocked scripts warn, they do not fail the job.** Failing would reject many ordinary scenes; staying silent gives wrong frames. The plan's test-frame check compares worker against worker, and every worker blocks the same script, so the frames agree with each other and still differ from the artist's view. The log warning is therefore the only automatic signal, and the submitter's own look at the test frames (already part of the plan) is the check. Alternative: fail by default with an opt-out, rejected as too noisy for v1.
 - **Identity is the PC's own key** (each PC already has one, as the plan says), and a job's signature uses it. Which signature scheme and whether the connection's own authentication is enough on its own is left to the implementing change; the spec only requires that a stored or forwarded job can still be verified.
 - **Signature covers the file-list hash.** Files then cannot be swapped after signing, because file contents are verified against their hashes when transferred.
-- **A worker serves files only to team members** even when a ticket is valid, so a ticket is not a bearer key. Feasibility with the file-transfer library's request hooks is not checked yet (open question).
+- **A worker serves files only to team members**, and refuses requests from PCs no longer in the team, even when a ticket is valid, so a ticket is not a bearer key. Decided: yes. Whether the file-transfer library lets the provider see and refuse the requester is not checked yet, and is the next technical check (a small spike).
+- **Owner override instead of failing closed.** When a sandbox cannot start, the default is to not run Blender, but the worker's owner can choose to allow running without it, with a notice that stays visible. Alternative: always fail closed, rejected because a PC with a broken sandbox would then be useless and owners would look for worse workarounds.
+- **Hard fail on blocked scripts is an opt-in setting; the default stays warn.** With it on, the submitter troubleshoots their own scene before real frames start, which is where the fix belongs.
+- **"Allow all and trust" per sender for the script listing,** so an owner is not asked on every job from a teammate they trust. Trust ends when the owner withdraws it or the sender leaves the team.
+- **The limited worker account is optional and after v1.** The installer would create it with one administrator prompt, and PotFrame must install and run without it.
 - **Sandbox and script listing are specified now, built later.** They are the second line of defence: auto-run off stops scripts, but a bug in Blender's file parser could still be triggered by a crafted file, and only a sandbox limits that. The listing is informational while auto-run is off; its main use is explaining blocked-script warnings and letting an owner refuse a sender's file.
 
 ## Adjacent risks noted, not specified here
@@ -55,9 +61,6 @@ Reproduce: make a scene with a text block (Register on) and a driver using a Pyt
 
 ## Open Questions
 
-- **Windows sandbox:** which approach (restricted token or AppContainer, a low-rights local account, or Windows Sandbox)? Not researched.
-- **Sandbox unavailable:** the spec fails closed on systems that support it. Should owners be able to allow running unsandboxed with a clear warning?
-- **Hard-fail option:** should a team be able to choose "fail the job when a script is blocked"?
-- **Provider-side membership check:** can the transfer library refuse non-members at request time? Needs a small spike.
-- **Limited worker account:** is it part of v1? It is cheap on Linux and Windows and covers parser bugs a little.
-- **Script listing:** is owner approval required for every job with scripts, or only for senders the owner has not marked trusted?
+- **Windows sandbox (research item):** which approach (restricted token or AppContainer, a low-rights local account, or Windows Sandbox)? Not researched yet. Until it is, Windows workers run unsandboxed and say so.
+- **Provider-side membership check (next technical check):** does the file-transfer library let the provider see who is asking and refuse? A small spike answers this; the requirement stands either way.
+- **Who owns the hard-fail setting:** the whole team, each worker's owner, or each job? The spec only says the setting exists and is off by default.

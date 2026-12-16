@@ -7,14 +7,14 @@ A `.blend` file can carry Python: startup scripts in text blocks, and drivers wh
 ## What Changes
 
 - Specify the v1 protections: Blender always starts with auto-run off, job data can never add Blender options or code, blocked scripts are reported instead of silently changing the render, only invited team members can send jobs, every job is signed, and tickets stay inside the team.
-- Specify, as planned for after v1: a sandbox around Blender, and a pre-render listing of embedded scripts shown to the worker's owner.
+- Specify, as planned for after v1: a sandbox around Blender (the owner can allow running without it), a pre-render listing of embedded scripts shown to the worker's owner with per-sender trust, and an optional limited worker account.
 - No code. No change to the existing programs.
 
 ## Capabilities
 
 ### New Capabilities
 - `job-security`: What a worker requires before it opens a scene (v1): auto-run off, no injected options, blocked-script warnings, team membership, signed jobs, tickets kept in the team.
-- `render-hardening`: Planned after v1: a sandboxed Blender process and a script listing for the worker's owner.
+- `render-hardening`: Planned after v1: a sandboxed Blender process, a script listing for the worker's owner, and an optional limited worker account.
 
 ### Modified Capabilities
 

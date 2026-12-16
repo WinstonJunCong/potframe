@@ -33,6 +33,17 @@ When Blender's log shows that a script was blocked, the worker SHALL record a wa
 - **WHEN** a driver uses a simple expression such as `frame * 0.1`
 - **THEN** it works as normal and produces no warning
 
+### Requirement: Blocked scripts can fail the job (opt-in)
+PotFrame SHALL offer a setting, off by default, that fails a job when a script in its scene was blocked. With the setting on, the job SHALL fail before the real frames start, and the submitter SHALL be told which script was blocked so they can fix their own scene. With the setting off, the warning above applies and the job continues.
+
+#### Scenario: Setting on
+- **WHEN** the setting is on and a test frame shows a blocked driver script
+- **THEN** the job fails before real frames start and the submitter sees the script's name
+
+#### Scenario: Setting off
+- **WHEN** the setting is off and a script is blocked
+- **THEN** the job continues with the warning only
+
 ### Requirement: Only invited team members can send jobs
 A worker SHALL accept jobs only from PCs that joined its team with a valid invite. Each PC SHALL have its own key. An invite code SHALL expire, and any team member SHALL be able to remove a PC from the team.
 
@@ -68,4 +79,8 @@ A ticket gives whoever holds it access to its file. The farm SHALL send tickets 
 
 #### Scenario: Outsider with a ticket
 - **WHEN** a PC outside the team presents a valid ticket for a file
+- **THEN** the worker refuses to send the file
+
+#### Scenario: Removed member with a ticket
+- **WHEN** a PC that was removed from the team asks for a file with a ticket it received earlier
 - **THEN** the worker refuses to send the file
