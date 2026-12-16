@@ -9,7 +9,7 @@
 - [x] 2.2 `run --invite` and `join`. Verify: integration test of a full join between two processes; used code refused; identity claim must match the connection.
 
 ## 3. Presence and sharing
-- [x] 3.1 `run`: answer members only, contact each member every 2 seconds, report online and offline. Verify: integration test where bob's `run` starts and stops and alice's output shows online then offline.
+- [x] 3.1 `run`: answer members only, keep a connection to each member, report online while it is alive, offline when it drops (12 s idle), reconnect by itself. Verify: integration test where bob's `run` stops, is killed and restarts, and alice's output shows online, offline, online.
 - [x] 3.2 List merging. Verify: unit tests (new member added, own address updated, another member's address kept); integration test where carol joins via bob and alice learns of carol.
 
 ## 4. Docs and final check

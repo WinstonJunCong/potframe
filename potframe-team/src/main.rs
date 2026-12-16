@@ -2,29 +2,38 @@
 //!
 //! Behaviour: openspec/changes/add-team-invites/specs/team-membership/spec.md
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use potframe_team::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 
 // Each protocol has a name (ALPN). Iroh uses it to hand an incoming connection
 // to the right handler, a bit like a URL path on a web server.
 const JOIN_ALPN: &[u8] = b"potframe/join/0";
 const HELLO_ALPN: &[u8] = b"potframe/hello/0";
 const MAX_MSG: usize = 64 * 1024;
-// shortcut: polling every 2 seconds is fine for a handful of PCs, use long-lived connections or events past a few dozen.
-const ROUND: Duration = Duration::from_secs(2);
-const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+// A member counts as online while its connection is alive. QUIC sends a tiny keep-alive
+// every 4 s; if nothing at all arrives for 12 s the connection is dropped and the member
+// is offline. 12 s rides out a short Wi-Fi blip. Only the PotFrame process can answer
+// the keep-alives, so a live connection means the program is running, not just the PC.
+const KEEP_ALIVE: Duration = Duration::from_secs(4);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+// While connected, swap member lists this often, so new members spread.
+const SYNC: Duration = Duration::from_secs(5);
+// Wait this long before trying again after a connection ends or fails.
+const RETRY: Duration = Duration::from_secs(1);
+// A dead address can hang instead of failing, so give up quickly and try the latest address.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 // The messages. serde turns these structs into JSON and back.
 #[derive(Serialize, Deserialize)]
@@ -101,11 +110,20 @@ async fn call<Req: Serialize, Resp: DeserializeOwned>(
     req: &Req,
 ) -> Result<Resp, Boxed> {
     let conn = endpoint.connect(addr, alpn).await?;
+    let reply = exchange(&conn, req).await;
+    conn.close(0u32.into(), b"done");
+    reply
+}
+
+/// Send one request on a new stream of an open connection and read the reply.
+async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
+    conn: &Connection,
+    req: &Req,
+) -> Result<Resp, Boxed> {
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&serde_json::to_vec(req)?).await?;
     send.finish()?; // "I am done sending": lets the other side read to the end
     let bytes = recv.read_to_end(MAX_MSG).await?;
-    conn.close(0u32.into(), b"done");
     // The other side answers Ok(data) or Err(message). `?` turns the message into our error.
     let reply: Result<Resp, String> = serde_json::from_slice(&bytes)?;
     Ok(reply?)
@@ -223,8 +241,9 @@ fn ok_json<T: Serialize>(value: T) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Debug)]
 struct JoinHandler(State);
+// Also carries the channel that reports connections coming and going, to `run`.
 #[derive(Clone, Debug)]
-struct HelloHandler(State);
+struct HelloHandler(State, mpsc::UnboundedSender<(EndpointId, bool)>);
 
 impl ProtocolHandler for JoinHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
@@ -235,12 +254,38 @@ impl ProtocolHandler for JoinHandler {
     }
 }
 
+// A member dialled us and keeps the connection open; every request on it is a
+// member-list swap. While it lives, that member counts as online too.
 impl ProtocolHandler for HelloHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        serve(conn, |remote, bytes| {
-            self.0.handle_hello(remote, bytes).and_then(ok_json)
-        })
-        .await
+        let remote = conn.remote_id();
+        let mut announced = false;
+        // accept_bi fails when the connection ends, which ends the loop.
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let Ok(bytes) = recv.read_to_end(MAX_MSG).await else {
+                break;
+            };
+            let answer = self.0.handle_hello(remote, &bytes).and_then(ok_json);
+            let is_member = answer.is_ok();
+            let reply = answer.unwrap_or_else(|message| {
+                serde_json::to_vec(&Err::<(), _>(message)).expect("a string always serializes")
+            });
+            if send.write_all(&reply).await.is_err() || send.finish().is_err() {
+                break;
+            }
+            if !is_member {
+                conn.closed().await; // let the stranger read the refusal first
+                break;
+            }
+            if !announced {
+                announced = true;
+                let _ = self.1.send((remote, true));
+            }
+        }
+        if announced {
+            let _ = self.1.send((remote, false));
+        }
+        Ok(())
     }
 }
 
@@ -248,8 +293,13 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
     let team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
     let key: SecretKey = load_or_create_key(dir)?;
     let me = key.public();
+    let quic = QuicTransportConfig::builder()
+        .keep_alive_interval(KEEP_ALIVE)
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
+        .build();
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(key)
+        .transport_config(quic)
         .bind()
         .await?;
 
@@ -258,9 +308,10 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
         team: Arc::new(Mutex::new(team)),
         pending: Arc::new(Mutex::new(None)),
     };
+    let (events, mut changes) = mpsc::unbounded_channel();
     let router = Router::builder(endpoint.clone())
         .accept(JOIN_ALPN, JoinHandler(state.clone()))
-        .accept(HELLO_ALPN, HelloHandler(state.clone()))
+        .accept(HELLO_ALPN, HelloHandler(state.clone(), events.clone()))
         .spawn();
 
     state.set_my_addr(me, endpoint.addr());
@@ -285,63 +336,91 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
     }
     eprintln!("Running. Ctrl-C to stop.");
 
-    let mut online: HashMap<EndpointId, bool> = HashMap::new();
-    let mut tick = tokio::time::interval(ROUND);
+    // Everyone dials everyone, so a pair has two connections; either one keeps the other online.
+    let mut dialing: HashSet<EndpointId> = HashSet::new();
+    // Connections alive per member, ours to them and theirs to us. Online means at least one:
+    // if only one direction can get through (a firewall), the member still shows as online.
+    let mut links: HashMap<EndpointId, u32> = HashMap::new();
+    let mut tick = tokio::time::interval(RETRY);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            _ = tick.tick() => round(&endpoint, &state, me, &mut online).await,
+            _ = tick.tick() => {
+                state.set_my_addr(me, endpoint.addr());
+                let members = state.team.lock().unwrap().members.clone();
+                for m in members.iter().filter(|m| m.id() != me && dialing.insert(m.id())) {
+                    tokio::spawn(keep_link(endpoint.clone(), state.clone(), m.id(), events.clone()));
+                }
+            }
+            Some((id, is_online)) = changes.recv() => {
+                let count = links.entry(id).or_insert(0);
+                if is_online {
+                    *count += 1;
+                } else {
+                    *count -= 1;
+                }
+                // Print only when the count goes between 0 and 1.
+                if (is_online && *count == 1) || (!is_online && *count == 0) {
+                    let name = state.team.lock().unwrap().name_of(&id);
+                    println!("{}: {name}", if is_online { "online" } else { "offline" });
+                }
+            }
         }
     }
     router.shutdown().await?;
     Ok(())
 }
 
-/// One round: say hello to every other member, in parallel, and note who answered.
-async fn round(
-    endpoint: &Endpoint,
-    state: &State,
-    me: EndpointId,
-    online: &mut HashMap<EndpointId, bool>,
+/// Stay connected to one member for as long as `run` lives: connect, swap lists
+/// now and then, and when the connection ends, wait a moment and connect again.
+async fn keep_link(
+    endpoint: Endpoint,
+    state: State,
+    id: EndpointId,
+    events: mpsc::UnboundedSender<(EndpointId, bool)>,
 ) {
-    // Refresh our own address (it can change), then take a snapshot to send.
-    state.set_my_addr(me, endpoint.addr());
-    let (team_id, snapshot) = {
-        let team = state.team.lock().unwrap();
-        (team.id.clone(), team.members.clone())
-    };
-
-    let mut calls = JoinSet::new();
-    for m in snapshot.iter().filter(|m| m.id() != me) {
-        let (endpoint, m) = (endpoint.clone(), m.clone());
-        let hello = Hello {
-            team: team_id.clone(),
-            members: snapshot.clone(),
-        };
-        calls.spawn(async move {
-            let reply = tokio::time::timeout(
-                HELLO_TIMEOUT,
-                call::<_, Vec<Member>>(&endpoint, m.addr.clone(), HELLO_ALPN, &hello),
-            )
-            .await;
-            (m, reply.ok().and_then(Result::ok))
-        });
-    }
-    while let Some(Ok((member, reply))) = calls.join_next().await {
-        let is_online = reply.is_some();
-        if let Some(theirs) = reply {
-            let mut team = state.team.lock().unwrap();
-            if team.merge(&member.id(), &theirs) {
-                println!("learned: {} members now", team.members.len());
-                let _ = save_team(&state.dir, &team);
+    loop {
+        // Use the latest known address each time; a list swap may have updated it.
+        let addr = state.team.lock().unwrap().addr_of(&id);
+        if let Some(addr) = addr {
+            let connecting =
+                tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, HELLO_ALPN));
+            if let Ok(Ok(conn)) = connecting.await {
+                let mut announced = false;
+                // Ends on the first failed swap or when the connection closes.
+                while swap_lists(&conn, &state).await.is_ok() {
+                    if !announced {
+                        announced = true;
+                        let _ = events.send((id, true));
+                    }
+                    tokio::select! {
+                        _ = conn.closed() => break,
+                        _ = tokio::time::sleep(SYNC) => {}
+                    }
+                }
+                if announced {
+                    let _ = events.send((id, false));
+                }
             }
         }
-        if online.insert(member.id(), is_online) != Some(is_online) {
-            println!(
-                "{}: {}",
-                if is_online { "online" } else { "offline" },
-                member.name
-            );
-        }
+        tokio::time::sleep(RETRY).await;
     }
+}
+
+/// Send what we know, merge what they know.
+async fn swap_lists(conn: &Connection, state: &State) -> Result<(), Boxed> {
+    let hello = {
+        let team = state.team.lock().unwrap();
+        Hello {
+            team: team.id.clone(),
+            members: team.members.clone(),
+        }
+    };
+    let theirs: Vec<Member> = exchange(conn, &hello).await?;
+    let mut team = state.team.lock().unwrap();
+    if team.merge(&conn.remote_id(), &theirs) {
+        println!("learned: {} members now", team.members.len());
+        save_team(&state.dir, &team)?;
+    }
+    Ok(())
 }

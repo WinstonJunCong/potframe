@@ -48,6 +48,16 @@ impl Team {
         }
     }
 
+    pub fn name_of(&self, id: &EndpointId) -> String {
+        let found = self.members.iter().find(|m| m.id() == *id);
+        found.map_or_else(|| id.fmt_short().to_string(), |m| m.name.clone())
+    }
+
+    pub fn addr_of(&self, id: &EndpointId) -> Option<EndpointAddr> {
+        let found = self.members.iter().find(|m| m.id() == *id);
+        found.map(|m| m.addr.clone())
+    }
+
     pub fn is_member(&self, id: &EndpointId) -> bool {
         self.members.iter().any(|m| m.id() == *id)
     }

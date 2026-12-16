@@ -60,11 +60,11 @@ A member PC that is running SHALL be able to create an invite code. The code SHA
 - **THEN** it lists the team and its members from what the PC has stored
 
 ### Requirement: Online status and list sharing
-While `run` is active, a PC SHALL accept requests only from current members of its team, and SHALL contact each other member every 2 seconds. It SHALL report a member as online when they answer and offline when they do not, printing a line when the state changes. Each contact SHALL also exchange member lists, so that every member learns of members who joined elsewhere. A member SHALL be able to update the stored address only of itself, never of another member.
+While `run` is active, a PC SHALL accept requests only from current members of its team, and SHALL keep one open connection to each other member, reconnecting by itself within a few seconds when a connection ends or fails. It SHALL report a member as online while a connection to or from that member is alive and offline when none is, printing a line when the state changes. A connection SHALL end when nothing has been received on it for 12 seconds, so a short network blip does not mark a member offline. While connected, members SHALL exchange member lists every 5 seconds, so that every member learns of members who joined elsewhere. A member SHALL be able to update the stored address only of itself, never of another member.
 
 #### Scenario: Online and offline
-- **WHEN** bob's `run` starts and later stops while alice's `run` is active
-- **THEN** alice's output reports bob online, and later offline
+- **WHEN** bob's `run` starts, stops (even by losing power or network), and starts again while alice's `run` is active
+- **THEN** alice's output reports bob online, then offline within about 12 seconds of the last sign of life, then online again without alice doing anything
 
 #### Scenario: Learning of a new member
 - **WHEN** carol joins through bob's invite while alice's `run` is active

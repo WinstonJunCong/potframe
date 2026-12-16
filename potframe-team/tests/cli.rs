@@ -136,6 +136,11 @@ fn join_with_code_then_code_is_dead_and_everyone_sees_each_other_online() {
     // Bob stops: alice sees him go offline.
     drop(bob);
     alice.wait_for("offline: bob");
+
+    // Bob comes back: alice reconnects on her own.
+    let mut bob = Running::start(b.path(), &[]);
+    bob.wait_for("online: alice");
+    alice.wait_for("online: bob");
 }
 
 #[test]
