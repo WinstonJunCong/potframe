@@ -20,6 +20,17 @@ const CODE_PREFIX: &str = "pf1-";
 pub struct Member {
     pub name: String,
     pub addr: EndpointAddr,
+    /// When this PC last joined through an invite (0 = the creator, or an old file).
+    /// A removal only counts if it is not older than this.
+    #[serde(default)]
+    pub joined: u64,
+}
+
+/// A note that a PC was removed, and when. It spreads between members like the member list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Removed {
+    pub id: EndpointId,
+    pub at: u64,
 }
 
 impl Member {
@@ -33,6 +44,8 @@ pub struct Team {
     pub id: String,
     pub name: String,
     pub members: Vec<Member>,
+    #[serde(default)]
+    pub removed: Vec<Removed>,
 }
 
 impl Team {
@@ -44,7 +57,9 @@ impl Team {
             members: vec![Member {
                 name: my_name.to_string(),
                 addr: EndpointAddr::new(me),
+                joined: 0,
             }],
+            removed: vec![],
         }
     }
 
@@ -58,8 +73,71 @@ impl Team {
         found.map(|m| m.addr.clone())
     }
 
+    /// In the team and not removed since it last joined.
     pub fn is_member(&self, id: &EndpointId) -> bool {
-        self.members.iter().any(|m| m.id() == *id)
+        let Some(m) = self.members.iter().find(|m| m.id() == *id) else {
+            return false;
+        };
+        // A tie goes to the removal.
+        self.removed_at(id).is_none_or(|at| m.joined > at)
+    }
+
+    fn removed_at(&self, id: &EndpointId) -> Option<u64> {
+        self.removed.iter().find(|r| r.id == *id).map(|r| r.at)
+    }
+
+    /// Mark a member removed now. Fails for yourself and for names nobody has.
+    pub fn remove(&mut self, name: &str, me: &EndpointId, at: u64) -> Result<(), String> {
+        let found = self
+            .members
+            .iter()
+            .find(|m| m.name == name && self.is_member(&m.id()));
+        let id = found.ok_or(format!("no member called {name}"))?.id();
+        if id == *me {
+            return Err("you cannot remove yourself; to leave, delete your potframe folder".into());
+        }
+        self.note_removed(Removed { id, at });
+        Ok(())
+    }
+
+    /// Keep the newest removal per PC. Returns true if it changed anything.
+    fn note_removed(&mut self, r: Removed) -> bool {
+        match self.removed.iter_mut().find(|mine| mine.id == r.id) {
+            Some(mine) if mine.at >= r.at => false,
+            Some(mine) => {
+                mine.at = r.at;
+                true
+            }
+            None => {
+                self.removed.push(r);
+                true
+            }
+        }
+    }
+
+    /// Take over removals another member (or our own file) knows about.
+    pub fn merge_removed(&mut self, theirs: &[Removed]) -> bool {
+        let mut changed = false;
+        for r in theirs {
+            changed |= self.note_removed(r.clone());
+        }
+        changed
+    }
+
+    /// A PC joins with a valid invite, or comes back after a removal.
+    pub fn add_joined(&mut self, name: String, addr: EndpointAddr, at: u64) {
+        match self.members.iter_mut().find(|m| m.id() == addr.id) {
+            Some(m) => {
+                m.name = name;
+                m.addr = addr;
+                m.joined = at;
+            }
+            None => self.members.push(Member {
+                name,
+                addr,
+                joined: at,
+            }),
+        }
     }
 
     /// Add what another member told us. Unknown members are added. A known
@@ -73,6 +151,11 @@ impl Team {
                 Some(mine) => {
                     if m.id() == *sender && mine.addr != m.addr {
                         mine.addr = m.addr.clone();
+                        changed = true;
+                    }
+                    // A newer join (a return after removal) overrides the older removal.
+                    if m.joined > mine.joined {
+                        mine.joined = m.joined;
                         changed = true;
                     }
                 }
@@ -170,11 +253,53 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
+/// Make the folder and what is in it readable by this user only. Called before
+/// any file is read or written; it fails rather than carry on with an open key.
+pub fn secure_dir(dir: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("cannot make {} private: {e}", dir.display());
+    fs::create_dir_all(dir).map_err(err)?;
+    lock_down(dir).map_err(err)
+}
+
+#[cfg(unix)]
+fn lock_down(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    set(dir, 0o700)?;
+    for name in ["key", "team.json"] {
+        // Files made too open by hand are fixed here; missing ones are made private on creation.
+        match set(&dir.join(name), 0o600) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Windows: drop the permissions the folder inherits and grant full control to
+// the current user only. New files in it inherit that. icacls ships with Windows.
+#[cfg(windows)]
+fn lock_down(dir: &Path) -> std::io::Result<()> {
+    let user = std::env::var("USERNAME").map_err(std::io::Error::other)?;
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:(OI)(CI)F"))
+        .output()?;
+    if status.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            String::from_utf8_lossy(&status.stdout).into_owned(),
+        ))
+    }
+}
+
 /// This PC's own key: read it, or make it the first time. It never leaves the PC.
-/// shortcut: on Windows the file relies on the user profile's own permissions, add an explicit access list if profiles are shared.
 pub fn load_or_create_key(dir: &Path) -> Result<SecretKey, String> {
     let path = dir.join("key");
     let err = |e: std::io::Error| format!("key file {}: {e}", path.display());
+    secure_dir(dir)?;
     if path.exists() {
         let bytes: [u8; 32] = fs::read(&path)
             .map_err(err)?
@@ -182,7 +307,6 @@ pub fn load_or_create_key(dir: &Path) -> Result<SecretKey, String> {
             .map_err(|_| format!("key file {} is damaged", path.display()))?;
         return Ok(SecretKey::from_bytes(&bytes));
     }
-    fs::create_dir_all(dir).map_err(err)?;
     let key = SecretKey::generate();
     write_private(&path, &key.to_bytes()).map_err(err)?;
     Ok(key)
@@ -201,6 +325,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
+// On Windows the file inherits the folder's user-only permissions (see lock_down).
 #[cfg(not(unix))]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::write(path, bytes)
@@ -208,6 +333,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub fn load_team(dir: &Path) -> Result<Option<Team>, String> {
     let path = dir.join("team.json");
+    if dir.exists() {
+        secure_dir(dir)?;
+    }
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -220,11 +348,12 @@ pub fn load_team(dir: &Path) -> Result<Option<Team>, String> {
 /// Write to a temporary file and rename it, so a crash never leaves half a file.
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
-    fs::create_dir_all(dir).map_err(err)?;
+    secure_dir(dir)?;
     let tmp = dir.join("team.json.tmp");
     let json = serde_json::to_vec_pretty(team).expect("a team always serializes");
     fs::write(&tmp, json).map_err(err)?;
-    fs::rename(&tmp, dir.join("team.json")).map_err(err)
+    fs::rename(&tmp, dir.join("team.json")).map_err(err)?;
+    secure_dir(dir) // the renamed file is new: make it 0600 too
 }
 
 #[cfg(test)]
@@ -240,6 +369,7 @@ mod tests {
         Member {
             name: name.into(),
             addr: EndpointAddr::new(id),
+            joined: 0,
         }
     }
 
@@ -325,6 +455,7 @@ mod tests {
         let moved = |who: EndpointId| Member {
             name: "x".into(),
             addr: EndpointAddr::new(who).with_ip_addr("10.0.0.9:1234".parse().unwrap()),
+            joined: 0,
         };
         // bob says carol moved: ignored. bob says he moved: accepted.
         assert!(!team.merge(&b, &[moved(c)]));
@@ -366,6 +497,114 @@ mod tests {
         assert_eq!(
             (back.id, back.name, back.members),
             (team.id, team.name, team.members)
+        );
+    }
+
+    fn team_of_three() -> (Team, EndpointId, EndpointId, EndpointId) {
+        let (a, b, c) = (id(), id(), id());
+        let mut team = Team::new("t", "alice", a);
+        team.merge(&b, &[member("bob", b), member("carol", c)]);
+        (team, a, b, c)
+    }
+
+    #[test]
+    fn removed_member_is_no_longer_a_member() {
+        let (mut team, a, b, c) = team_of_three();
+        team.remove("bob", &a, 100).unwrap();
+        assert!(!team.is_member(&b));
+        assert!(team.is_member(&c) && team.is_member(&a));
+    }
+
+    #[test]
+    fn cannot_remove_yourself_or_a_stranger() {
+        let (mut team, a, _, _) = team_of_three();
+        assert!(
+            team.remove("alice", &a, 100)
+                .unwrap_err()
+                .contains("yourself")
+        );
+        assert!(
+            team.remove("dave", &a, 100)
+                .unwrap_err()
+                .contains("no member")
+        );
+        assert!(team.removed.is_empty());
+    }
+
+    #[test]
+    fn removal_spreads_and_the_newest_wins() {
+        let (mut team, a, b, _) = team_of_three();
+        let mut other = team.clone();
+        other.remove("bob", &a, 100).unwrap();
+        assert!(team.merge_removed(&other.removed));
+        assert!(!team.is_member(&b));
+        assert!(!team.merge_removed(&other.removed)); // nothing new the second time
+        assert!(team.merge_removed(&[Removed { id: b, at: 200 }]));
+        assert_eq!(team.removed[0].at, 200);
+    }
+
+    #[test]
+    fn rejoining_after_removal_beats_the_removal() {
+        let (mut team, a, b, _) = team_of_three();
+        team.remove("bob", &a, 100).unwrap();
+        team.add_joined("bob".into(), EndpointAddr::new(b), 150);
+        assert!(team.is_member(&b));
+        // another PC that only knows the removal learns of the rejoin
+        let (mut stale, _, _, _) = (team.clone(), 0, 0, 0);
+        stale.members[1].joined = 0;
+        assert!(!stale.is_member(&b));
+        assert!(stale.merge(&a, &team.members));
+        assert!(stale.is_member(&b));
+    }
+
+    #[test]
+    fn old_team_files_without_removals_still_load() {
+        let (team, ..) = team_of_three();
+        let mut json: serde_json::Value = serde_json::to_value(&team).unwrap();
+        json.as_object_mut().unwrap().remove("removed");
+        for m in json["members"].as_array_mut().unwrap() {
+            m.as_object_mut().unwrap().remove("joined");
+        }
+        let old: Team = serde_json::from_value(json).unwrap();
+        assert!(old.removed.is_empty() && old.members.len() == 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_and_files_are_private_and_fixed_when_too_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("potframe");
+        load_or_create_key(&home).unwrap();
+        save_team(&home, &Team::new("t", "alice", id())).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home), 0o700);
+        assert_eq!(mode(&home.join("key")), 0o600);
+        assert_eq!(mode(&home.join("team.json")), 0o600);
+        // someone loosens them; the next load puts it right
+        fs::set_permissions(home.join("key"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        load_or_create_key(&home).unwrap();
+        assert_eq!(mode(&home.join("key")), 0o600);
+        assert_eq!(mode(&home), 0o700);
+    }
+
+    // Windows: only the current user (plus accounts Windows always adds) may be in the list.
+    #[cfg(windows)]
+    #[test]
+    fn folder_is_locked_to_the_current_user_on_windows() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("potframe");
+        load_or_create_key(&home).unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&home)
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(list.contains(&std::env::var("USERNAME").unwrap()), "{list}");
+        assert!(
+            !list.contains("Everyone") && !list.contains("BUILTIN\\Users"),
+            "{list}"
         );
     }
 }

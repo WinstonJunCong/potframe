@@ -7,7 +7,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -47,6 +47,16 @@ struct JoinRequest {
 struct Hello {
     team: String,
     members: Vec<Member>,
+    #[serde(default)]
+    removed: Vec<Removed>,
+}
+
+/// What a member answers to a hello: what it knows.
+#[derive(Serialize, Deserialize)]
+struct Lists {
+    members: Vec<Member>,
+    #[serde(default)]
+    removed: Vec<Removed>,
 }
 
 type Boxed = Box<dyn Error + Send + Sync>;
@@ -59,6 +69,7 @@ async fn main() {
     let result = match args.as_slice() {
         ["create", team, me] => create(&dir, team, me),
         ["members"] => members(&dir),
+        ["remove", name] => remove(&dir, name),
         ["join", code, me] => join(&dir, code, me).await,
         ["run"] => run(&dir, false).await,
         ["run", "--invite"] => run(&dir, true).await,
@@ -67,7 +78,8 @@ async fn main() {
                 "usage: potframe-team create <team-name> <your-name>\n       \
                  potframe-team run [--invite]\n       \
                  potframe-team join <invite-code> <your-name>\n       \
-                 potframe-team members"
+                 potframe-team members\n       \
+                 potframe-team remove <name>"
             );
             process::exit(2);
         }
@@ -97,8 +109,24 @@ fn members(dir: &Path) -> Result<(), Boxed> {
     println!("team: {}", team.name);
     for m in &team.members {
         let you = if m.id() == me { "  (you)" } else { "" };
-        println!("  {}  {}{you}", m.name, m.id().fmt_short());
+        let gone = if team.is_member(&m.id()) {
+            ""
+        } else {
+            "  (removed)"
+        };
+        println!("  {}  {}{you}{gone}", m.name, m.id().fmt_short());
     }
+    Ok(())
+}
+
+/// Take a PC out of the team. Other members find out when they next connect to
+/// someone who knows; a running `run` on this PC picks the change up from the file.
+fn remove(dir: &Path, name: &str) -> Result<(), Boxed> {
+    let mut team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
+    let me = load_or_create_key(dir)?.public();
+    team.remove(name, &me, now())?;
+    save_team(dir, &team)?;
+    println!("Removed {name}. They need a new invite code to come back.");
     Ok(())
 }
 
@@ -130,10 +158,11 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
 }
 
 async fn join(dir: &Path, code: &str, me: &str) -> Result<(), Boxed> {
-    if load_team(dir)?.is_some() {
+    let invite = Invite::decode(code)?;
+    // A PC that was removed still has its old team file; a code for the same team lets it return.
+    if load_team(dir)?.is_some_and(|t| t.id != invite.team) {
         return Err("this PC is already in a team".into());
     }
-    let invite = Invite::decode(code)?;
     if now() > invite.expires {
         return Err("this invite code expired".into());
     }
@@ -175,6 +204,19 @@ impl State {
         }
     }
 
+    /// `remove` runs as a separate program and writes the team file; pick up its news.
+    /// shortcut: if `remove` and a list swap save in the same instant, one can overwrite
+    /// the other; the removal is then simply done again, upgrade to a lock file if it matters.
+    fn reload_removals(&self) {
+        let Ok(Some(saved)) = load_team(&self.dir) else {
+            return;
+        };
+        let mut team = self.team.lock().unwrap();
+        if team.merge_removed(&saved.removed) {
+            let _ = save_team(&self.dir, &team);
+        }
+    }
+
     /// A PC asks to join. `remote` is who it really is, proven by the connection.
     fn handle_join(&self, remote: EndpointId, bytes: &[u8]) -> Result<Team, String> {
         let req: JoinRequest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -184,29 +226,32 @@ impl State {
         }
         check_invite(&mut self.pending.lock().unwrap(), &req.secret, now())?;
         let mut team = self.team.lock().unwrap();
+        // Not a member yet, or removed earlier: a valid invite makes it one (again).
         if !team.is_member(&remote) {
             println!("joined: {}", req.name);
-            team.members.push(Member {
-                name: req.name,
-                addr: req.addr,
-            });
+            team.add_joined(req.name, req.addr, now());
             save_team(&self.dir, &team)?;
         }
         Ok(team.clone())
     }
 
     /// A member says hello and shares what it knows. Only members get an answer.
-    fn handle_hello(&self, remote: EndpointId, bytes: &[u8]) -> Result<Vec<Member>, String> {
+    fn handle_hello(&self, remote: EndpointId, bytes: &[u8]) -> Result<Lists, String> {
         let hello: Hello = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut team = self.team.lock().unwrap();
         if hello.team != team.id || !team.is_member(&remote) {
             return Err("not a member of this team".into());
         }
-        if team.merge(&remote, &hello.members) {
+        // Removals first, so a PC removed here is not counted when the lists merge.
+        let changed = team.merge_removed(&hello.removed) | team.merge(&remote, &hello.members);
+        if changed {
             println!("learned: {} members now", team.members.len());
             save_team(&self.dir, &team)?;
         }
-        Ok(team.members.clone())
+        Ok(Lists {
+            members: team.members.clone(),
+            removed: team.removed.clone(),
+        })
     }
 }
 
@@ -347,6 +392,7 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
                 state.set_my_addr(me, endpoint.addr());
+                state.reload_removals();
                 let members = state.team.lock().unwrap().members.clone();
                 for m in members.iter().filter(|m| m.id() != me && dialing.insert(m.id())) {
                     tokio::spawn(keep_link(endpoint.clone(), state.clone(), m.id(), events.clone()));
@@ -381,21 +427,36 @@ async fn keep_link(
 ) {
     loop {
         // Use the latest known address each time; a list swap may have updated it.
-        let addr = state.team.lock().unwrap().addr_of(&id);
+        // A removed member is not dialled; if it is let back in, the next round dials it again.
+        let addr = {
+            let team = state.team.lock().unwrap();
+            team.is_member(&id).then(|| team.addr_of(&id)).flatten()
+        };
         if let Some(addr) = addr {
             let connecting =
                 tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, HELLO_ALPN));
             if let Ok(Ok(conn)) = connecting.await {
                 let mut announced = false;
-                // Ends on the first failed swap or when the connection closes.
-                while swap_lists(&conn, &state).await.is_ok() {
-                    if !announced {
-                        announced = true;
-                        let _ = events.send((id, true));
+                let mut last_swap: Option<Instant> = None;
+                // Ends on a failed swap, a closed connection or when the member is removed.
+                loop {
+                    if !state.team.lock().unwrap().is_member(&id) {
+                        conn.close(0u32.into(), b"removed");
+                        break;
+                    }
+                    if last_swap.is_none_or(|t| t.elapsed() >= SYNC) {
+                        if swap_lists(&conn, &state).await.is_err() {
+                            break;
+                        }
+                        last_swap = Some(Instant::now());
+                        if !announced {
+                            announced = true;
+                            let _ = events.send((id, true));
+                        }
                     }
                     tokio::select! {
                         _ = conn.closed() => break,
-                        _ = tokio::time::sleep(SYNC) => {}
+                        _ = tokio::time::sleep(RETRY) => {}
                     }
                 }
                 if announced {
@@ -414,11 +475,14 @@ async fn swap_lists(conn: &Connection, state: &State) -> Result<(), Boxed> {
         Hello {
             team: team.id.clone(),
             members: team.members.clone(),
+            removed: team.removed.clone(),
         }
     };
-    let theirs: Vec<Member> = exchange(conn, &hello).await?;
+    let theirs: Lists = exchange(conn, &hello).await?;
     let mut team = state.team.lock().unwrap();
-    if team.merge(&conn.remote_id(), &theirs) {
+    let changed =
+        team.merge_removed(&theirs.removed) | team.merge(&conn.remote_id(), &theirs.members);
+    if changed {
         println!("learned: {} members now", team.members.len());
         save_team(&state.dir, &team)?;
     }

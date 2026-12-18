@@ -164,3 +164,42 @@ fn member_invited_by_another_member_becomes_known_to_the_first() {
     alice.wait_for("online: carol");
     carol.wait_for("online: alice");
 }
+
+#[test]
+fn removed_member_is_cut_off_everywhere_and_can_return_with_a_fresh_invite() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &["--invite"]);
+    run_ok(c.path(), &["join", &bob.first_line(), "carol"]);
+    let mut carol = Running::start(c.path(), &[]);
+    alice.wait_for("online: bob");
+    alice.wait_for("online: carol");
+    carol.wait_for("online: bob");
+
+    // You cannot remove yourself or someone who is not there.
+    assert!(run_err(a.path(), &["remove", "alice"]).contains("yourself"));
+    assert!(run_err(a.path(), &["remove", "dave"]).contains("no member"));
+
+    // Alice removes bob while everyone is running.
+    run_ok(a.path(), &["remove", "bob"]);
+    assert!(run_ok(a.path(), &["members"]).contains("(removed)"));
+    alice.wait_for("offline: bob");
+    // Carol hears it from alice and drops bob too, though bob still has his key.
+    carol.wait_for("offline: bob");
+    bob.wait_for("offline: alice");
+
+    // Back with a fresh code. Bob stops first; his old team file is still there.
+    drop(bob);
+    drop(alice);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &[]);
+    alice.wait_for("online: bob");
+    bob.wait_for("online: alice");
+}
