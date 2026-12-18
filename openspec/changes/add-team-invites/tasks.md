@@ -16,4 +16,4 @@
 - [x] 4.1 `potframe-team/README.md` with the two-PC manual test. Verify: the commands match the CLI.
 - [x] 4.2 `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` clean.
 - [x] 4.3 `openspec validate add-team-invites` passes.
-- [ ] 4.4 Manual: two different PCs, the test in the README. Record the result in the PR.
+- [x] 4.4 Manual: two different PCs, the test in the README. Passed: the owner ran it on two PCs, all good.
