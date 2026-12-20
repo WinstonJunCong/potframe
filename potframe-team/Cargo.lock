@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "potframe-team"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.4",

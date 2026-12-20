@@ -1,0 +1,44 @@
+name: auto-tag
+
+# When a version bump lands on main, create the v<version> tag and start the release.
+# Tags pushed with the built-in token do not start other workflows, so release.yml is
+# started here by hand (workflow_dispatch) on the new tag.
+on:
+  push:
+    branches: [main]
+    paths: ["potframe-*/Cargo.toml"]
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the shared version
+        id: version
+        run: |
+          # The package version is the first `version = "..."` line of each manifest.
+          versions=$(for f in potframe-*/Cargo.toml; do
+            echo "$f $(grep -m1 '^version' "$f" | sed 's/.*"\(.*\)".*/\1/')"
+          done)
+          echo "$versions"
+          if [ "$(echo "$versions" | awk '{print $2}' | sort -u | wc -l)" -ne 1 ]; then
+            echo "::error::the programs do not share one version, not tagging"
+            exit 1
+          fi
+          echo "value=$(echo "$versions" | head -1 | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - name: Tag and release
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "v$VERSION already exists, nothing to do"
+            exit 0
+          fi
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+          gh workflow run release.yml --ref "v$VERSION"
