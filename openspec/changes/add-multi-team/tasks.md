@@ -1,7 +1,7 @@
 # Tasks
 
 ## 1. Layout and moving
-- [ ] 1.1 Team folders under `teams/`, folder naming with the id suffix on a clash, permissions on the whole tree. Verify: unit tests for naming, a clash and the file modes.
+- [x] 1.1 Team folders under `teams/`, folder naming with the id suffix on a clash, permissions on the whole tree. Verify: unit tests for naming, a clash and the file modes.
 - [x] 1.2 Move an old `team.json` into its team folder once. Verify: unit test that an old layout loads, moves, and a second start does nothing.
 
 ## 2. Commands
