@@ -14,11 +14,10 @@ potframe/                 (same place as today)
 - **Moving old data.** If `potframe/team.json` exists, the first start moves it to `teams/<name>/team.json` (rename, so it is atomic) and leaves `key` where it is. Running it twice does nothing. A PC with no team has no `teams/` folder.
 - Permissions from the removal change apply to the whole tree: `potframe/`, `teams/` and every team folder, `0700`/`0600` on Linux and the user-only access list on Windows.
 
-## Identity: open question 1
+## Identity (decided: one key per PC for all teams)
 
-**Default: one key per PC for all teams.** It is simple (one network address, one connection per peer, `key` is made once) and the owner has one thing to protect.
-**The alternative is a key per team.** Two teams cannot tell that the same PC is in both, and losing one key affects one team. It costs a separate network endpoint (port, discovery record) per team, so `run` holds several, and it makes "this PC is busy" harder to tell across teams.
-Not decided; the default stands until the owner chooses. Moving between the two later means re-inviting.
+**Decision: one key per PC for all teams.** It is simple (one network address, one connection per peer, `key` is made once) and the owner has one thing to protect.
+**The alternative was a key per team.** Two teams cannot tell that the same PC is in both, and losing one key affects one team. It costs a separate network endpoint (port, discovery record) per team, so `run` holds several, and it makes "this PC is busy" harder to tell across teams. The owner chose the shared key. Moving to separate keys later would mean re-inviting.
 
 ## Commands
 
@@ -43,11 +42,13 @@ A PC is one machine. While it renders for one team it should report itself busy 
 
 A command with a missing or wrong argument names the command and what is missing, then prints that command's own usage line, for example: `join needs an invite code and your name: potframe-team join <code> <your-name>`. Only a command that does not exist at all lists the commands, on one line.
 
-## Open questions
+## Decisions
 
-1. One shared key or one per team (above).
-2. A team name must be unique on one PC? Proposed: no, add the id suffix to the folder and require `--team` by id prefix to tell them apart.
-3. Your display name is chosen per team at `join` (as now). Fine?
+1. One shared key for all teams (above).
+2. Two teams on one PC may have the same name. The folder gets `-` and the first 6 characters of the team id, and `--team` accepts the start of the id to tell them apart.
+3. Your display name is chosen per team at `join`, so it can differ between teams.
+
+No open questions remain.
 
 ## Shortcuts
 

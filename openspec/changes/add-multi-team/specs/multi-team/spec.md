@@ -7,6 +7,14 @@ A PC SHALL be able to belong to several teams. Each team's data SHALL be kept in
 - **WHEN** a PC that is in team studio joins team class with a valid invite
 - **THEN** `teams` lists both, and each team has its own folder
 
+#### Scenario: Same name twice
+- **WHEN** a PC is in two different teams that are both called studio
+- **THEN** both are kept, the second folder name ends in a short part of its team id, and `--team` with the start of an id picks one
+
+#### Scenario: Different names per team
+- **WHEN** the PC joins team studio as winst and team class as winston
+- **THEN** each team shows the name chosen for it
+
 #### Scenario: Already in it
 - **WHEN** a PC that is an active member of studio joins studio again
 - **THEN** it is told it is already a member and nothing changes
