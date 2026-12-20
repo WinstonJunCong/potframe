@@ -12,12 +12,17 @@ cargo build --release          # program: target/release/potframe-team
 potframe-team create studio alice     # PC 1: new team "studio", you are "alice"
 potframe-team run --invite            # PC 1: stays running, prints an invite code
 potframe-team join pf1-... bob        # PC 2: join with that code, you are "bob"
-potframe-team run                     # any member: show who is online (Ctrl-C to stop)
-potframe-team members                 # list the team (works offline)
-potframe-team remove bob              # take a PC out of the team
+potframe-team run                     # any member: show who is online, in all your teams (Ctrl-C to stop)
+potframe-team teams                   # the teams this PC is in (works offline)
+potframe-team members                 # list the members of every team (works offline)
+potframe-team remove bob              # take a PC out of a team
+potframe-team leave                   # take this PC out of a team yourself
+potframe-team members --team studio   # with several teams: say which one (also remove, leave, run --invite)
 ```
 
-`run` prints `online: NAME` / `offline: NAME` as members come and go, and `joined: NAME` when someone uses your invite.
+`run` prints `online: NAME` / `offline: NAME` as members come and go, and `joined: NAME` when someone uses your invite. A PC can be in several teams (`create` or `join` again); `run` then covers all of them and ends each line with the team, like `online: bob (studio)`.
+
+`--team` takes a team name or the start of its id. It is optional while the PC is in one team. With several, `members` lists them all, while `remove`, `leave` and `run --invite` stop and list the team names if you do not say which. A command with a missing word says what is missing and shows only its own usage line.
 
 ## How it works
 
@@ -30,14 +35,25 @@ potframe-team remove bob              # take a PC out of the team
 
 Everything lives in one folder: `%APPDATA%\potframe` on Windows, `~/.local/share/potframe` on Linux (`$XDG_DATA_HOME/potframe` if that is set; `POTFRAME_HOME` overrides both).
 
+```
+potframe/
+  key                      this PC's key, one for all its teams
+  teams/studio/team.json   one folder per team
+  teams/class/team.json
+```
+
 - `key` is this PC's secret key, its identity in the team. **Never share it or copy it to another PC**: whoever has it can pretend to be this PC. Each PC makes its own.
-- `team.json` is the team: its name, the members and who was removed. It has no secrets.
-- Only your own account can read the folder and both files (Linux: `0700` and `0600`; Windows: only your user is in the folder's access list). The program sets this every time it starts and refuses to carry on if it cannot.
-- Deleting the folder removes this PC from the team. To get back in, someone must send you a new invite code.
+- `teams/<name>/team.json` is one team: its name, the members and who left or was removed. It has no secrets. If two teams have the same name, the second folder ends in `-` and the first 6 characters of its id. A team file from an older program (`team.json` directly in the folder) is moved into its team folder the first time the new program starts; the key stays.
+- Only your own account can read the folder, every team folder and their files (Linux: `0700` and `0600`; Windows: only your user is in the folder's access list). The program sets this every time it starts and refuses to carry on if it cannot.
+- To leave a team, run `potframe-team leave` (see below). Deleting a team folder also gets rid of this PC there, but nobody is told, so the others keep showing it as a member.
 
 ## Removing a PC
 
-`potframe-team remove bob` takes bob out of your team (any member can do this). It works whether or not `run` is active. Everyone who hears of it closes their connection to bob and refuses him from then on, even though he still has his old key. The news travels from member to member with the team lists, so a PC that was offline hears it when it reconnects. Bob is told straight away if he is connected (the removal rides along with a last list swap before the connection is closed), or the next time he contacts any member (they answer with the removals and nothing else). He only believes it from a member of his own team, so nobody else can kick him out. Then his `run` stops, `members` says he is out, and he keeps his key and folder. Bob needs a fresh invite code to return (`join <code> bob`); codes stay single-use. You cannot remove yourself; to leave, delete your folder.
+`potframe-team remove bob` takes bob out of your team (any member can do this). It works whether or not `run` is active. Everyone who hears of it closes their connection to bob and refuses him from then on, even though he still has his old key. The news travels from member to member with the team lists, so a PC that was offline hears it when it reconnects. Bob is told straight away if he is connected (the removal rides along with a last list swap before the connection is closed), or the next time he contacts any member (they answer with the removals and nothing else). He only believes it from a member of his own team, so nobody else can kick him out. Then his `run` stops, `members` says he is out, and he keeps his key and folder. Bob needs a fresh invite code to return (`join <code> bob`); codes stay single-use. You cannot remove yourself; to leave, use `leave`.
+
+## Leaving a team
+
+`potframe-team leave [--team NAME]` takes this PC out of one team. Its other teams are not touched. It writes your own removal first, then tells every member it can reach with one last list swap, so they treat it like any removal: they close their connection to you, and they pass the news on to members you could not reach. A PC that was offline hears it with its next list swap. If `run` is going on this PC it stops by itself. You keep your key and your folder; `teams` shows `(left)` next to it, `members` says this PC is no longer in the team, and a fresh invite code (`join <code> <your-name>`) brings you back. Members that do not answer within a few seconds are skipped, and `leave` says how many it told.
 
 ## Manual test on two PCs
 
@@ -51,7 +67,9 @@ Everything lives in one folder: `%APPDATA%\potframe` on Windows, `~/.local/share
 8. Told, not just cut off: right after the removal, `run` on the removed PC (PC 2) prints that it was removed and stops by itself. `potframe-team members` on PC 2 says "no longer in it" and shows `(removed)` next to its own name, and `potframe-team run` there refuses to start and asks for a new invite code. The key and folder are kept.
 9. Removed while offline: stop `run` on PC 2 first, run `remove bob` on PC 1 (PC 1 keeps running), then start `run` on PC 2. It should stop within a few seconds with the same message.
 10. Coming back: stop `run` on both, start `run --invite` on PC 1, and on PC 2 run `potframe-team join <new code> bob`, then `run`. Both show `online:` again.
+11. Leaving: with both PCs running, run `potframe-team leave` on PC 2. It prints `Told 1 of 1 members`, PC 1 prints `offline: bob` and `members` there shows `(left)` next to bob, and `run` on PC 2 stops by itself. Join again with a fresh code as in step 10.
+12. Two teams: on PC 2 also `create class carol`, and on PC 1 `join <code from PC 2 run --invite --team class> alice2` (so PC 1 is in studio and class under two names). `potframe-team teams` on PC 1 lists both. `potframe-team run` on both shows `online: ... (studio)` and `online: ... (class)`. Run `potframe-team leave --team studio` on PC 1: `teams` shows `(left)` on studio only, and `run` keeps PC 1 online in class. `remove bob` or `leave` without `--team` stops and lists the team names.
 
 ## Not done yet
 
-More than one team per PC, and running without Iroh's public servers.
+Running without Iroh's public servers, and telling a team that a PC is busy rendering.

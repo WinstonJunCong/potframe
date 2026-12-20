@@ -31,6 +31,9 @@ pub struct Member {
 pub struct Removed {
     pub id: EndpointId,
     pub at: u64,
+    /// The PC took itself out (`leave`) rather than being removed by someone else.
+    #[serde(default)]
+    pub left: bool,
 }
 
 impl Member {
@@ -82,6 +85,11 @@ impl Team {
         self.removed_at(id).is_none_or(|at| m.joined > at)
     }
 
+    /// Is this PC out because it left on its own (not because someone removed it)?
+    pub fn left_by(&self, id: &EndpointId) -> bool {
+        !self.is_member(id) && self.removed.iter().any(|r| r.id == *id && r.left)
+    }
+
     fn removed_at(&self, id: &EndpointId) -> Option<u64> {
         self.removed.iter().find(|r| r.id == *id).map(|r| r.at)
     }
@@ -94,9 +102,26 @@ impl Team {
             .find(|m| m.name == name && self.is_member(&m.id()));
         let id = found.ok_or(format!("no member called {name}"))?.id();
         if id == *me {
-            return Err("you cannot remove yourself; to leave, delete your potframe folder".into());
+            return Err("you cannot remove yourself; to leave, run: potframe-team leave".into());
         }
-        self.note_removed(Removed { id, at });
+        self.note_removed(Removed {
+            id,
+            at,
+            left: false,
+        });
+        Ok(())
+    }
+
+    /// This PC leaves: its own removal, which spreads like any other. Fails if it is already out.
+    pub fn leave(&mut self, me: &EndpointId, at: u64) -> Result<(), String> {
+        if !self.is_member(me) {
+            return Err(format!("this PC is not in team {}", self.name));
+        }
+        self.note_removed(Removed {
+            id: *me,
+            at,
+            left: true,
+        });
         Ok(())
     }
 
@@ -105,7 +130,7 @@ impl Team {
         match self.removed.iter_mut().find(|mine| mine.id == r.id) {
             Some(mine) if mine.at >= r.at => false,
             Some(mine) => {
-                mine.at = r.at;
+                *mine = r; // the newer record decides whether it reads as left or removed
                 true
             }
             None => {
@@ -264,16 +289,23 @@ pub fn secure_dir(dir: &Path) -> Result<(), String> {
 #[cfg(unix)]
 fn lock_down(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    set(dir, 0o700)?;
-    for name in ["key", "team.json"] {
-        // Files made too open by hand are fixed here; missing ones are made private on creation.
-        match set(&dir.join(name), 0o600) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+    // Folders (the data folder, `teams` and each team's folder) 0700, files in them 0600.
+    // Things made too open by hand are fixed here; new files are made private on creation.
+    fn walk(path: &Path, depth: u32) -> std::io::Result<()> {
+        let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if path.is_dir() {
+            set(0o700)?;
+            if depth > 0 {
+                for entry in fs::read_dir(path)? {
+                    walk(&entry?.path(), depth - 1)?;
+                }
+            }
+            Ok(())
+        } else {
+            set(0o600)
         }
     }
-    Ok(())
+    walk(dir, 3)
 }
 
 // Windows: drop the permissions the folder inherits and grant full control to
@@ -359,11 +391,129 @@ pub fn save_merged(dir: &Path, team: &mut Team) -> Result<(), String> {
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
     secure_dir(dir)?;
+    // A team folder sits in `teams/`, which is made on the way and has to be private too.
+    if let Some(teams) = dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "teams"))
+    {
+        secure_dir(teams)?;
+    }
     let tmp = dir.join("team.json.tmp");
     let json = serde_json::to_vec_pretty(team).expect("a team always serializes");
     fs::write(&tmp, json).map_err(err)?;
     fs::rename(&tmp, dir.join("team.json")).map_err(err)?;
     secure_dir(dir) // the renamed file is new: make it 0600 too
+}
+
+/// A team on this PC: the folder it lives in and what is in its file.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub dir: PathBuf,
+    pub team: Team,
+}
+
+/// The folder for a new team under `root/teams`: its name, or the name with `-` and the
+/// first 6 characters of its id when another team already uses that name.
+pub fn folder_for(root: &Path, name: &str, id: &str) -> Result<PathBuf, String> {
+    let mut safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        safe = "team".into();
+    }
+    let plain = root.join("teams").join(&safe);
+    match load_team(&plain)? {
+        Some(t) if t.id != id => Ok(root.join("teams").join(format!("{safe}-{}", short_id(id)))),
+        _ => Ok(plain),
+    }
+}
+
+pub fn short_id(id: &str) -> &str {
+    &id[..id.len().min(6)]
+}
+
+/// Every team on this PC, by folder name. Old single-team data is moved first.
+pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
+    migrate_old_layout(root)?;
+    let teams = root.join("teams");
+    let Ok(entries) = fs::read_dir(&teams) else {
+        return Ok(vec![]);
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    dirs.sort();
+    let mut found = vec![];
+    for dir in dirs {
+        if let Some(team) = load_team(&dir)? {
+            found.push(Found { dir, team });
+        }
+    }
+    Ok(found)
+}
+
+/// An older program kept one team in `root/team.json`. Move it to its team folder once
+/// (a rename, so it is all or nothing); the key stays where it is. Nothing to do afterwards.
+pub fn migrate_old_layout(root: &Path) -> Result<(), String> {
+    let old = root.join("team.json");
+    if !old.exists() {
+        return Ok(());
+    }
+    let bytes = fs::read(&old).map_err(|e| format!("team file {}: {e}", old.display()))?;
+    let team: Team = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("team file {} is damaged: {e}", old.display()))?;
+    let dir = folder_for(root, &team.name, &team.id)?;
+    secure_dir(&dir)?;
+    fs::rename(&old, dir.join("team.json"))
+        .map_err(|e| format!("cannot move {} into {}: {e}", old.display(), dir.display()))?;
+    secure_dir(root)
+}
+
+/// Choose one team: by `--team` (a name, or the start of an id), or the only one there is.
+pub fn pick_team(found: &[Found], want: Option<&str>) -> Result<usize, String> {
+    let describe = |hits: &[usize]| {
+        hits.iter()
+            .map(|&i| format!("{} ({})", found[i].team.name, short_id(&found[i].team.id)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let Some(want) = want else {
+        return match found.len() {
+            0 => Err("this PC is not in a team yet".into()),
+            1 => Ok(0),
+            _ => Err(format!(
+                "this PC is in several teams, choose one with --team <name>: {}",
+                describe(&(0..found.len()).collect::<Vec<_>>())
+            )),
+        };
+    };
+    let by_name: Vec<usize> = (0..found.len())
+        .filter(|&i| found[i].team.name == want)
+        .collect();
+    let hits = if by_name.is_empty() {
+        (0..found.len())
+            .filter(|&i| found[i].team.id.starts_with(want))
+            .collect()
+    } else {
+        by_name
+    };
+    match hits.len() {
+        0 if found.is_empty() => Err("this PC is not in a team yet".into()),
+        0 => Err(format!(
+            "no team matches {want}; this PC is in: {}",
+            describe(&(0..found.len()).collect::<Vec<_>>())
+        )),
+        1 => Ok(hits[0]),
+        _ => Err(format!(
+            "several teams match {want}, use the start of an id: {}",
+            describe(&hits)
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +692,27 @@ mod tests {
     }
 
     #[test]
+    fn leaving_is_a_removal_of_yourself_and_spreads_like_one() {
+        let (mut team, a, b, c) = team_of_three();
+        let mut bobs = team.clone();
+        bobs.leave(&b, 100).unwrap();
+        assert!(!bobs.is_member(&b));
+        assert!(team.merge_removed(&bobs.removed));
+        assert!(!team.is_member(&b) && team.is_member(&a) && team.is_member(&c));
+        // Leaving twice, or after being removed, is refused.
+        assert!(bobs.leave(&b, 200).unwrap_err().contains("not in team"));
+        assert!(team.leave(&b, 200).is_err());
+    }
+
+    #[test]
+    fn joining_again_after_leaving_makes_a_member_again() {
+        let (mut team, _, b, _) = team_of_three();
+        team.leave(&b, 100).unwrap();
+        team.add_joined("bob".into(), EndpointAddr::new(b), 150);
+        assert!(team.is_member(&b));
+    }
+
+    #[test]
     fn removal_spreads_and_the_newest_wins() {
         let (mut team, a, b, _) = team_of_three();
         let mut other = team.clone();
@@ -549,7 +720,11 @@ mod tests {
         assert!(team.merge_removed(&other.removed));
         assert!(!team.is_member(&b));
         assert!(!team.merge_removed(&other.removed)); // nothing new the second time
-        assert!(team.merge_removed(&[Removed { id: b, at: 200 }]));
+        assert!(team.merge_removed(&[Removed {
+            id: b,
+            at: 200,
+            left: false,
+        }]));
         assert_eq!(team.removed[0].at, 200);
     }
 
@@ -612,6 +787,118 @@ mod tests {
         load_or_create_key(&home).unwrap();
         assert_eq!(mode(&home.join("key")), 0o600);
         assert_eq!(mode(&home), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_tree_of_team_folders_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("potframe");
+        load_or_create_key(&home).unwrap();
+        let team = Team::new("studio", "alice", id());
+        let folder = folder_for(&home, "studio", &team.id).unwrap();
+        save_team(&folder, &team).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for p in [&home, &home.join("teams"), &folder] {
+            assert_eq!(mode(p), 0o700, "{}", p.display());
+        }
+        assert_eq!(mode(&folder.join("team.json")), 0o600);
+        // loosened by hand, fixed by the next look at the teams
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(folder.join("team.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        list_teams(&home).unwrap();
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join("team.json")), 0o600);
+    }
+
+    #[test]
+    fn folder_names_use_the_team_name_and_an_id_suffix_on_a_clash() {
+        let dir = tempdir().unwrap();
+        let (first, second) = (
+            Team::new("studio", "a", id()),
+            Team::new("studio", "a", id()),
+        );
+        let one = folder_for(dir.path(), "studio", &first.id).unwrap();
+        assert_eq!(one, dir.path().join("teams").join("studio"));
+        save_team(&one, &first).unwrap();
+        // The same team keeps its folder; another with the same name gets the suffix.
+        assert_eq!(folder_for(dir.path(), "studio", &first.id).unwrap(), one);
+        let two = folder_for(dir.path(), "studio", &second.id).unwrap();
+        assert_eq!(
+            two.file_name().unwrap().to_string_lossy(),
+            format!("studio-{}", &second.id[..6])
+        );
+        // Characters that do not belong in a folder name are replaced.
+        let odd = folder_for(dir.path(), "a/b c", "0123456789").unwrap();
+        assert_eq!(odd.file_name().unwrap().to_string_lossy(), "a-b-c");
+    }
+
+    #[test]
+    fn an_old_team_file_moves_once_and_the_key_stays() {
+        let dir = tempdir().unwrap();
+        let key = load_or_create_key(dir.path()).unwrap().to_bytes();
+        let team = Team::new("studio", "alice", id());
+        fs::write(
+            dir.path().join("team.json"),
+            serde_json::to_vec(&team).unwrap(),
+        )
+        .unwrap();
+        let found = list_teams(dir.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].team.id, team.id);
+        assert!(!dir.path().join("team.json").exists());
+        assert_eq!(fs::read(dir.path().join("key")).unwrap(), key);
+        // A second start finds nothing to move.
+        assert_eq!(list_teams(dir.path()).unwrap().len(), 1);
+    }
+
+    fn found(name: &str, id: &str) -> Found {
+        let mut team = Team::new(name, "me", self::id());
+        team.id = id.into();
+        Found {
+            dir: PathBuf::from(name),
+            team,
+        }
+    }
+
+    #[test]
+    fn picking_a_team_by_name_by_id_start_or_the_only_one() {
+        assert!(pick_team(&[], None).unwrap_err().contains("not in a team"));
+        let one = [found("studio", "aaaaaa1")];
+        assert_eq!(pick_team(&one, None), Ok(0));
+        assert_eq!(pick_team(&one, Some("studio")), Ok(0));
+        assert!(
+            pick_team(&one, Some("nope"))
+                .unwrap_err()
+                .contains("no team matches")
+        );
+        let teams = [
+            found("studio", "aaaaaa1"),
+            found("studio", "bbbbbb2"),
+            found("class", "cccccc3"),
+        ];
+        assert!(
+            pick_team(&teams, None)
+                .unwrap_err()
+                .contains("several teams")
+        );
+        assert_eq!(pick_team(&teams, Some("class")), Ok(2));
+        assert_eq!(pick_team(&teams, Some("bbb")), Ok(1));
+        let err = pick_team(&teams, Some("studio")).unwrap_err();
+        assert!(err.contains("aaaaaa") && err.contains("bbbbbb"), "{err}");
+    }
+
+    #[test]
+    fn left_and_removed_are_told_apart_and_a_later_removal_replaces_a_leave() {
+        let (mut team, a, b, _) = team_of_three();
+        team.leave(&b, 100).unwrap();
+        assert!(team.left_by(&b) && !team.left_by(&a));
+        // Someone removes him after he rejoined: now he was removed, not left.
+        team.add_joined("bob".into(), EndpointAddr::new(b), 150);
+        assert!(!team.left_by(&b));
+        team.remove("bob", &a, 200).unwrap();
+        assert!(!team.is_member(&b) && !team.left_by(&b));
     }
 
     // Windows: only the current user (plus accounts Windows always adds) may be in the list.
