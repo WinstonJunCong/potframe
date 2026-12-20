@@ -14,6 +14,14 @@ Everything about a member is its public key. A removed PC still has a valid key,
 - **Permissions.** Linux: folder `0700`, key and team file `0600`, set when created and re-applied when loaded, so a file made too open by hand is fixed on next start. Windows: the folder lives in `%APPDATA%\potframe`, and on creation its inherited permissions are replaced with full control for the current user only (the `icacls` tool that ships with Windows; no new dependency). A failure to lock down is an error, not a warning, so the key is never used while open.
 - **README.** Says where the folder is for each system, what the files are, "never share or copy the key file", "deleting the folder leaves the team (you would need a new invite)".
 
+## Telling the removed PC
+
+- **No new message type.** A removal is already carried in the `removed` list that members swap. So the notice is just that list, delivered on purpose: (1) the remover does one last list swap with the removed PC before it closes the connection; (2) a member that is contacted by a removed PC answers with its `removed` list only (no members), instead of a bare "refused". The removed PC merges it like any other removal and finds its own id in it.
+- **Who may tell.** The removed PC merges removals only from a PC that is a member of its own team and is the other end of the authenticated connection (the connection is tied to the key, which is why no extra signature is needed). A stranger gets no hearing. A removed PC's own lists are never merged by others.
+- **What the removed PC does.** It keeps its key and its folder (so a fresh invite works and nothing is lost by mistake), saves the removal, `members` shows it is out, `run` stops with a message and refuses to start again. `join <code> <name>` with a fresh invite brings it back, as before.
+- **Saving must not undo a removal.** `remove` is a separate program writing the same file as `run`. Before `run` saves, it takes in any removal already in the file, so a list swap that lands right after a `remove` cannot wipe it (found in testing).
+- **Why not delete the folder.** Deleting on someone's say-so is destructive, and the owner may want to read the old team file; the key alone is not a risk once the others refuse it.
+
 ## Open points / shortcuts
 
 - `shortcut: removal times come from each PC's own clock, so a clock that is days wrong can win or lose a rejoin race; use a counter per member if that happens.`

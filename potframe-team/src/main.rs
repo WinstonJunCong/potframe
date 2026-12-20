@@ -107,6 +107,9 @@ fn members(dir: &Path) -> Result<(), Boxed> {
     let team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
     let me = load_or_create_key(dir)?.public();
     println!("team: {}", team.name);
+    if !team.is_member(&me) {
+        println!("{}", removed_notice(&team));
+    }
     for m in &team.members {
         let you = if m.id() == me { "  (you)" } else { "" };
         let gone = if team.is_member(&m.id()) {
@@ -117,6 +120,13 @@ fn members(dir: &Path) -> Result<(), Boxed> {
         println!("  {}  {}{you}{gone}", m.name, m.id().fmt_short());
     }
     Ok(())
+}
+
+fn removed_notice(team: &Team) -> String {
+    format!(
+        "This PC was removed from team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <code> <your-name>",
+        team.name
+    )
 }
 
 /// Take a PC out of the team. Other members find out when they next connect to
@@ -189,6 +199,7 @@ async fn join(dir: &Path, code: &str, me: &str) -> Result<(), Boxed> {
 // Arc = shared ownership across tasks; Mutex = one task at a time may change it.
 #[derive(Clone, Debug)]
 struct State {
+    me: EndpointId,
     dir: PathBuf,
     team: Arc<Mutex<Team>>,
     pending: Arc<Mutex<Option<Pending>>>,
@@ -213,7 +224,7 @@ impl State {
         };
         let mut team = self.team.lock().unwrap();
         if team.merge_removed(&saved.removed) {
-            let _ = save_team(&self.dir, &team);
+            let _ = save_merged(&self.dir, &mut team);
         }
     }
 
@@ -230,7 +241,7 @@ impl State {
         if !team.is_member(&remote) {
             println!("joined: {}", req.name);
             team.add_joined(req.name, req.addr, now());
-            save_team(&self.dir, &team)?;
+            save_merged(&self.dir, &mut team)?;
         }
         Ok(team.clone())
     }
@@ -239,14 +250,25 @@ impl State {
     fn handle_hello(&self, remote: EndpointId, bytes: &[u8]) -> Result<Lists, String> {
         let hello: Hello = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut team = self.team.lock().unwrap();
-        if hello.team != team.id || !team.is_member(&remote) {
+        if hello.team != team.id || !team.is_member(&self.me) {
+            return Err("not a member of this team".into());
+        }
+        if !team.is_member(&remote) {
+            // A PC we removed gets told so (the removals, nothing else), so it can step out.
+            // Anyone who was never a member gets a plain refusal.
+            if team.members.iter().any(|m| m.id() == remote) {
+                return Ok(Lists {
+                    members: vec![],
+                    removed: team.removed.clone(),
+                });
+            }
             return Err("not a member of this team".into());
         }
         // Removals first, so a PC removed here is not counted when the lists merge.
         let changed = team.merge_removed(&hello.removed) | team.merge(&remote, &hello.members);
         if changed {
             println!("learned: {} members now", team.members.len());
-            save_team(&self.dir, &team)?;
+            save_merged(&self.dir, &mut team)?;
         }
         Ok(Lists {
             members: team.members.clone(),
@@ -311,7 +333,7 @@ impl ProtocolHandler for HelloHandler {
                 break;
             };
             let answer = self.0.handle_hello(remote, &bytes).and_then(ok_json);
-            let is_member = answer.is_ok();
+            let is_member = self.0.team.lock().unwrap().is_member(&remote);
             let reply = answer.unwrap_or_else(|message| {
                 serde_json::to_vec(&Err::<(), _>(message)).expect("a string always serializes")
             });
@@ -338,6 +360,9 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
     let team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
     let key: SecretKey = load_or_create_key(dir)?;
     let me = key.public();
+    if !team.is_member(&me) {
+        return Err(removed_notice(&team).into());
+    }
     let quic = QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
         .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
@@ -349,6 +374,7 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
         .await?;
 
     let state = State {
+        me,
         dir: dir.to_path_buf(),
         team: Arc::new(Mutex::new(team)),
         pending: Arc::new(Mutex::new(None)),
@@ -391,8 +417,12 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
-                state.set_my_addr(me, endpoint.addr());
                 state.reload_removals();
+                if !state.team.lock().unwrap().is_member(&me) {
+                    eprintln!("{}", removed_notice(&state.team.lock().unwrap()));
+                    break;
+                }
+                state.set_my_addr(me, endpoint.addr());
                 let members = state.team.lock().unwrap().members.clone();
                 for m in members.iter().filter(|m| m.id() != me && dialing.insert(m.id())) {
                     tokio::spawn(keep_link(endpoint.clone(), state.clone(), m.id(), events.clone()));
@@ -426,6 +456,10 @@ async fn keep_link(
     events: mpsc::UnboundedSender<(EndpointId, bool)>,
 ) {
     loop {
+        // If we were removed there is nobody left to connect to.
+        if !state.team.lock().unwrap().is_member(&state.me) {
+            return;
+        }
         // Use the latest known address each time; a list swap may have updated it.
         // A removed member is not dialled; if it is let back in, the next round dials it again.
         let addr = {
@@ -440,7 +474,15 @@ async fn keep_link(
                 let mut last_swap: Option<Instant> = None;
                 // Ends on a failed swap, a closed connection or when the member is removed.
                 loop {
-                    if !state.team.lock().unwrap().is_member(&id) {
+                    let gone = {
+                        let team = state.team.lock().unwrap();
+                        !team.is_member(&id) || !team.is_member(&state.me)
+                    };
+                    if gone {
+                        // Last words: our removals go with this swap, which is how the removed PC hears of it.
+                        // The reply is ignored (swap_lists drops lists from non-members).
+                        let _ =
+                            tokio::time::timeout(CONNECT_TIMEOUT, swap_lists(&conn, &state)).await;
                         conn.close(0u32.into(), b"removed");
                         break;
                     }
@@ -480,11 +522,15 @@ async fn swap_lists(conn: &Connection, state: &State) -> Result<(), Boxed> {
     };
     let theirs: Lists = exchange(conn, &hello).await?;
     let mut team = state.team.lock().unwrap();
+    // Only a current member of our team may tell us anything, including that we were removed.
+    if !team.is_member(&conn.remote_id()) {
+        return Ok(());
+    }
     let changed =
         team.merge_removed(&theirs.removed) | team.merge(&conn.remote_id(), &theirs.members);
     if changed {
         println!("learned: {} members now", team.members.len());
-        save_team(&state.dir, &team)?;
+        save_merged(&state.dir, &mut team)?;
     }
     Ok(())
 }

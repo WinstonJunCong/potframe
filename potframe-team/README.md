@@ -37,7 +37,7 @@ Everything lives in one folder: `%APPDATA%\potframe` on Windows, `~/.local/share
 
 ## Removing a PC
 
-`potframe-team remove bob` takes bob out of your team (any member can do this). It works whether or not `run` is active. Everyone who hears of it closes their connection to bob and refuses him from then on, even though he still has his old key. The news travels from member to member with the team lists, so a PC that was offline hears it when it reconnects. Bob needs a fresh invite code to return (`join <code> bob`); codes stay single-use. You cannot remove yourself; to leave, delete your folder.
+`potframe-team remove bob` takes bob out of your team (any member can do this). It works whether or not `run` is active. Everyone who hears of it closes their connection to bob and refuses him from then on, even though he still has his old key. The news travels from member to member with the team lists, so a PC that was offline hears it when it reconnects. Bob is told straight away if he is connected (the removal rides along with a last list swap before the connection is closed), or the next time he contacts any member (they answer with the removals and nothing else). He only believes it from a member of his own team, so nobody else can kick him out. Then his `run` stops, `members` says he is out, and he keeps his key and folder. Bob needs a fresh invite code to return (`join <code> bob`); codes stay single-use. You cannot remove yourself; to leave, delete your folder.
 
 ## Manual test on two PCs
 
@@ -48,7 +48,9 @@ Everything lives in one folder: `%APPDATA%\potframe` on Windows, `~/.local/share
 5. Offline and back: on PC 2 unplug the network (or kill the program, or put it to sleep). Within about 12 seconds PC 1 prints `offline: bob`. Plug back in or restart `run`; PC 1 prints `online: bob` again within a few seconds. A drop of a few seconds (Wi-Fi blip) should print nothing.
 6. On PC 2 (or a third PC) try the same code again: it must be refused ("already used").
 7. Removal: with both PCs running, run `potframe-team remove bob` on PC 1. Within a few seconds both PCs show the other `offline:` and stay that way. `potframe-team members` on PC 1 shows `(removed)` next to bob.
-8. Coming back: stop `run` on both, start `run --invite` on PC 1, and on PC 2 run `potframe-team join <new code> bob`, then `run`. Both show `online:` again.
+8. Told, not just cut off: right after the removal, `run` on the removed PC (PC 2) prints that it was removed and stops by itself. `potframe-team members` on PC 2 says "no longer in it" and shows `(removed)` next to its own name, and `potframe-team run` there refuses to start and asks for a new invite code. The key and folder are kept.
+9. Removed while offline: stop `run` on PC 2 first, run `remove bob` on PC 1 (PC 1 keeps running), then start `run` on PC 2. It should stop within a few seconds with the same message.
+10. Coming back: stop `run` on both, start `run --invite` on PC 1, and on PC 2 run `potframe-team join <new code> bob`, then `run`. Both show `online:` again.
 
 ## Not done yet
 

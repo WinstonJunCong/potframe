@@ -48,6 +48,32 @@ Once a PC has learned a member's removal it SHALL close its connections to that 
 - **WHEN** bob, removed, connects to carol and sends a member list
 - **THEN** carol refuses him and changes nothing
 
+### Requirement: A removed PC is told
+Before closing its connection to a PC it has just removed, a member SHALL send that PC its list of removals once. A member that later refuses a removed PC SHALL answer with the removals and nothing else about the team. A PC SHALL accept removals only from a current member of its own team, identified by the key of the connection.
+
+#### Scenario: Removed while connected
+- **WHEN** alice removes bob while bob's `run` is connected to her
+- **THEN** bob learns of it before the connection is closed
+
+#### Scenario: Removed while offline
+- **WHEN** bob was offline during the removal and later starts `run`, which contacts alice or carol
+- **THEN** that member answers with the removals, bob learns of his removal and stops as above
+
+#### Scenario: Nobody else can kick a PC out
+- **WHEN** a PC that is not a member of bob's team tells bob he was removed
+- **THEN** bob ignores it and stays in the team
+
+### Requirement: A removed PC steps out
+When a PC learns that it was removed, it SHALL keep its key and its folder, record the removal in its team file, say so in `members`, stop `run`, and refuse to start `run` until it has joined again with a fresh invite code.
+
+#### Scenario: Stops by itself
+- **WHEN** bob learns that he was removed while `run` is active
+- **THEN** `run` prints that this PC was removed and stops, and `members` says he is no longer in the team
+
+#### Scenario: Removed PC starts again
+- **WHEN** bob, who knows he was removed, runs `run`
+- **THEN** it fails with a message that a new invite code is needed, and `join` with one works
+
 ### Requirement: Coming back needs a fresh invite
 A removed PC SHALL be able to rejoin only with a new, unused, unexpired invite code. Invite codes SHALL stay single-use. A rejoin SHALL spread like a removal, so a later rejoin overrides an earlier removal.
 

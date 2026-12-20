@@ -11,6 +11,11 @@
 - [x] 2.3 Refuse removed PCs on every protocol and close their connections; spread removals through list exchanges. Verify: integration tests with three processes: remove while connected, offline member learns later, removed PC cannot push a list.
 - [x] 2.4 Rejoin with a fresh code. Verify: integration test; old code still single-use.
 
-## 3. Final checks
-- [x] 3.1 `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` clean; `openspec validate add-team-removal` passes.
-- [ ] 3.2 Manual, two PCs: remove one while both run, see it refused and shown offline; rejoin with a fresh code. Record the result in the PR.
+## 3. Telling the removed PC
+- [x] 3.1 Remover does a last list swap before closing; members answer a removed PC with the removals. Verify: integration test where bob's `run` stops by itself after alice removes him, and `members` on bob says he is out.
+- [x] 3.2 Offline case and stranger case. Verify: integration test where bob starts `run` after the removal and learns it from carol; unit test that removals from a non-member are not merged.
+- [x] 3.3 `run` refuses to start while removed; rejoin works. Verify: integration test.
+
+## 4. Final checks
+- [x] 4.1 `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` clean; `openspec validate add-team-removal` passes.
+- [ ] 4.2 Manual, two PCs: remove one while both run, see it stop by itself, then rejoin with a fresh code. Record the result in the PR.

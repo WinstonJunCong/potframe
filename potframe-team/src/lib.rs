@@ -345,6 +345,16 @@ pub fn load_team(dir: &Path) -> Result<Option<Team>, String> {
     }
 }
 
+/// Save the team of a running program. Another program (`remove`) may have written a
+/// removal to the file since we last looked; take it in first so saving never undoes it.
+/// shortcut: a write that lands between the read and the rename here can still be lost; use a lock file if that shows up.
+pub fn save_merged(dir: &Path, team: &mut Team) -> Result<(), String> {
+    if let Some(saved) = load_team(dir)? {
+        team.merge_removed(&saved.removed);
+    }
+    save_team(dir, team)
+}
+
 /// Write to a temporary file and rename it, so a crash never leaves half a file.
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
@@ -567,6 +577,21 @@ mod tests {
         }
         let old: Team = serde_json::from_value(json).unwrap();
         assert!(old.removed.is_empty() && old.members.len() == 3);
+    }
+
+    #[test]
+    fn saving_a_running_team_does_not_undo_a_removal_written_by_another_program() {
+        let dir = tempdir().unwrap();
+        let (mut running, a, b, _) = team_of_three();
+        save_team(dir.path(), &running).unwrap();
+        // the `remove` program writes the removal to the file...
+        let mut on_disk = load_team(dir.path()).unwrap().unwrap();
+        on_disk.remove("bob", &a, 100).unwrap();
+        save_team(dir.path(), &on_disk).unwrap();
+        // ...then the running program saves its own older view
+        save_merged(dir.path(), &mut running).unwrap();
+        assert!(!load_team(dir.path()).unwrap().unwrap().is_member(&b));
+        assert!(!running.is_member(&b));
     }
 
     #[cfg(unix)]
