@@ -4,7 +4,7 @@
 
 ```
 potframe/                 (same place as today)
-  key                     one key for this PC, shared by all teams (see open question 1)
+  key                     one key for this PC, shared by all teams (decided, see Identity)
   teams/
     studio/team.json
     class-2027/team.json
