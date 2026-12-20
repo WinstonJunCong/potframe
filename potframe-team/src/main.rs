@@ -61,98 +61,211 @@ struct Lists {
 
 type Boxed = Box<dyn Error + Send + Sync>;
 
+/// A wrong or missing argument: exit code 2 and a message that names the command.
+#[derive(Debug)]
+struct Usage(String);
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl Error for Usage {}
+
+fn usage<T>(why: &str, line: &str) -> Result<T, Boxed> {
+    Err(Box::new(Usage(format!("{why}: potframe-team {line}"))))
+}
+
+const ALL_USAGE: &str = "usage: potframe-team create <team-name> <your-name>\n       \
+    potframe-team join <invite-code> <your-name>\n       \
+    potframe-team teams\n       \
+    potframe-team members [--team <name>]\n       \
+    potframe-team remove <name> [--team <name>]\n       \
+    potframe-team leave [--team <name>]\n       \
+    potframe-team run [--invite [--team <name>]]";
+
+/// Pull `--team <name>` out of the arguments, wherever it is.
+fn take_team<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, Option<&'a str>), Boxed> {
+    let (mut rest, mut team) = (vec![], None);
+    let mut it = args.iter();
+    while let Some(&a) = it.next() {
+        if a == "--team" {
+            match it.next() {
+                Some(&name) if team.is_none() => team = Some(name),
+                _ => return usage("--team needs one team name", "<command> --team <name>"),
+            }
+        } else {
+            rest.push(a);
+        }
+    }
+    Ok((rest, team))
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let dir = data_dir();
-    let result = match args.as_slice() {
-        ["create", team, me] => create(&dir, team, me),
-        ["members"] => members(&dir),
-        ["remove", name] => remove(&dir, name),
-        ["leave"] => leave(&dir).await,
-        ["join", code, me] => join(&dir, code, me).await,
-        ["run"] => run(&dir, false).await,
-        ["run", "--invite"] => run(&dir, true).await,
-        _ => {
-            eprintln!(
-                "usage: potframe-team create <team-name> <your-name>\n       \
-                 potframe-team run [--invite]\n       \
-                 potframe-team join <invite-code> <your-name>\n       \
-                 potframe-team members\n       \
-                 potframe-team remove <name>\n       \
-                 potframe-team leave"
-            );
+    let root = data_dir();
+    let result = dispatch(&root, &args).await;
+    if let Err(e) = result {
+        if let Some(u) = e.downcast_ref::<Usage>() {
+            eprintln!("{u}");
             process::exit(2);
         }
-    };
-    if let Err(e) = result {
         eprintln!("error: {e}");
         process::exit(1);
     }
 }
 
-fn create(dir: &Path, team: &str, me: &str) -> Result<(), Boxed> {
-    if load_team(dir)?.is_some() {
-        return Err("this PC is already in a team".into());
+async fn dispatch(root: &Path, args: &[&str]) -> Result<(), Boxed> {
+    let Some((&cmd, rest)) = args.split_first() else {
+        eprintln!("{ALL_USAGE}");
+        process::exit(2);
+    };
+    let (rest, team) = take_team(rest)?;
+    let takes_team = matches!(cmd, "members" | "remove" | "leave" | "run");
+    if team.is_some() && !takes_team {
+        return usage(&format!("{cmd} does not take --team"), cmd);
     }
-    let key = load_or_create_key(dir)?;
-    save_team(dir, &Team::new(team, me, key.public()))?;
+    match (cmd, rest.as_slice()) {
+        ("create", [name, me]) => create(root, name, me),
+        ("create", _) => usage(
+            "create needs a team name and your name",
+            "create <team-name> <your-name>",
+        ),
+        ("join", [code, me]) => join(root, code, me).await,
+        ("join", _) => usage(
+            "join needs an invite code and your name",
+            "join <invite-code> <your-name>",
+        ),
+        ("teams", []) => teams(root),
+        ("members", []) => members(root, team),
+        ("remove", [name]) => remove(root, name, team),
+        ("remove", _) => usage(
+            "remove needs the name of one member",
+            "remove <name> [--team <name>]",
+        ),
+        ("leave", []) => leave(root, team).await,
+        ("run", []) if team.is_none() => run(root, false, None).await,
+        ("run", ["--invite"]) => run(root, true, team).await,
+        ("run", _) => usage(
+            "run takes no name, and --team only goes with --invite",
+            "run [--invite [--team <name>]]",
+        ),
+        ("teams" | "members" | "leave", _) => usage(&format!("{cmd} takes no other words"), cmd),
+        _ => {
+            eprintln!("unknown command {cmd}\n{ALL_USAGE}");
+            process::exit(2);
+        }
+    }
+}
+
+fn create(root: &Path, name: &str, me: &str) -> Result<(), Boxed> {
+    let key = load_or_create_key(root)?;
+    migrate_old_layout(root)?;
+    let team = Team::new(name, me, key.public());
+    save_team(&folder_for(root, name, &team.id)?, &team)?;
     println!(
-        "Created team {team}. You are {me} ({}).",
+        "Created team {name}. You are {me} ({}).",
         key.public().fmt_short()
     );
     Ok(())
 }
 
-fn members(dir: &Path) -> Result<(), Boxed> {
-    let team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
-    let me = load_or_create_key(dir)?.public();
-    println!("team: {}", team.name);
-    if !team.is_member(&me) {
-        println!("{}", removed_notice(&team));
+fn teams(root: &Path) -> Result<(), Boxed> {
+    let me = load_or_create_key(root)?.public();
+    let found = list_teams(root)?;
+    if found.is_empty() {
+        println!("this PC is not in a team yet");
     }
-    for m in &team.members {
-        let you = if m.id() == me { "  (you)" } else { "" };
-        let gone = if team.is_member(&m.id()) {
+    for f in &found {
+        let t = &f.team;
+        let state = if t.is_member(&me) {
             ""
+        } else if t.left_by(&me) {
+            "  (left)"
         } else {
             "  (removed)"
         };
-        println!("  {}  {}{you}{gone}", m.name, m.id().fmt_short());
+        let count = t.members.iter().filter(|m| t.is_member(&m.id())).count();
+        println!(
+            "{}  you: {}  {count} members{state}",
+            t.name,
+            t.name_of(&me)
+        );
     }
     Ok(())
 }
 
-fn removed_notice(team: &Team) -> String {
+fn members(root: &Path, want: Option<&str>) -> Result<(), Boxed> {
+    let me = load_or_create_key(root)?.public();
+    let found = list_teams(root)?;
+    let shown: Vec<&Found> = match want {
+        Some(_) => vec![&found[pick_team(&found, want)?]],
+        None if found.is_empty() => return Err("this PC is not in a team yet".into()),
+        None => found.iter().collect(),
+    };
+    for f in shown {
+        let team = &f.team;
+        println!("team: {}", team.name);
+        if !team.is_member(&me) {
+            println!("{}", removed_notice(team, &me));
+        }
+        for m in &team.members {
+            let you = if m.id() == me { "  (you)" } else { "" };
+            let gone = if team.is_member(&m.id()) {
+                ""
+            } else if team.left_by(&m.id()) {
+                "  (left)"
+            } else {
+                "  (removed)"
+            };
+            println!("  {}  {}{you}{gone}", m.name, m.id().fmt_short());
+        }
+    }
+    Ok(())
+}
+
+fn removed_notice(team: &Team, me: &EndpointId) -> String {
+    let how = if team.left_by(me) {
+        "left"
+    } else {
+        "was removed from"
+    };
     format!(
-        "This PC was removed from team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <code> <your-name>",
+        "This PC {how} team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <code> <your-name>",
         team.name
     )
 }
 
 /// Take a PC out of the team. Other members find out when they next connect to
 /// someone who knows; a running `run` on this PC picks the change up from the file.
-fn remove(dir: &Path, name: &str) -> Result<(), Boxed> {
-    let mut team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
-    let me = load_or_create_key(dir)?.public();
+fn remove(root: &Path, name: &str, want: Option<&str>) -> Result<(), Boxed> {
+    let me = load_or_create_key(root)?.public();
+    let found = list_teams(root)?;
+    let f = &found[pick_team(&found, want)?];
+    let mut team = f.team.clone();
     team.remove(name, &me, now())?;
-    save_team(dir, &team)?;
-    println!("Removed {name}. They need a new invite code to come back.");
+    save_team(&f.dir, &team)?;
+    println!(
+        "Removed {name} from {}. They need a new invite code to come back.",
+        team.name
+    );
     Ok(())
 }
 
-/// Leave the team. The removal is written first, so it holds even if nobody can be reached.
+/// Leave a team. The removal is written first, so it holds even if nobody can be reached.
 /// Then every member we can reach gets one last list swap that carries it, as a removal does
 /// in `run`; the others hear it from those members, and a PC that was offline hears it with
 /// its next list swap. The key and the folder stay, so a fresh invite code brings this PC back.
 /// shortcut: a member that does not answer within a few seconds is skipped and not retried;
 /// upgrade to retrying in the background if a team shows a stale member for too long.
-async fn leave(dir: &Path) -> Result<(), Boxed> {
-    let mut team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
-    let key = load_or_create_key(dir)?;
+async fn leave(root: &Path, want: Option<&str>) -> Result<(), Boxed> {
+    let key = load_or_create_key(root)?;
+    let found = list_teams(root)?;
+    let f = &found[pick_team(&found, want)?];
+    let mut team = f.team.clone();
     team.leave(&key.public(), now())?;
-    save_team(dir, &team)?;
+    save_team(&f.dir, &team)?;
     println!("Left team {}. Telling the other members...", team.name);
 
     let endpoint = Endpoint::builder(presets::N0)
@@ -217,17 +330,21 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
     Ok(reply?)
 }
 
-async fn join(dir: &Path, code: &str, me: &str) -> Result<(), Boxed> {
+async fn join(root: &Path, code: &str, me: &str) -> Result<(), Boxed> {
     let invite = Invite::decode(code)?;
-    // A PC that was removed still has its old team file; a code for the same team lets it return.
-    if load_team(dir)?.is_some_and(|t| t.id != invite.team) {
-        return Err("this PC is already in a team".into());
+    let key = load_or_create_key(root)?;
+    let found = list_teams(root)?;
+    // A PC that was removed or left still has its old team folder; a code for the same team lets it return.
+    let old = found.iter().find(|f| f.team.id == invite.team);
+    if old.is_some_and(|f| f.team.is_member(&key.public())) {
+        let name = &old.expect("checked above").team.name;
+        return Err(format!("this PC is already a member of team {name}").into());
     }
     if now() > invite.expires {
         return Err("this invite code expired".into());
     }
     let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(load_or_create_key(dir)?)
+        .secret_key(key)
         .bind()
         .await?;
     let request = JoinRequest {
@@ -236,7 +353,11 @@ async fn join(dir: &Path, code: &str, me: &str) -> Result<(), Boxed> {
         addr: endpoint.addr(),
     };
     let team: Team = call(&endpoint, invite.addr, JOIN_ALPN, &request).await?;
-    save_team(dir, &team)?;
+    let dir = match old {
+        Some(f) => f.dir.clone(),
+        None => folder_for(root, &team.name, &team.id)?,
+    };
+    save_team(&dir, &team)?;
     endpoint.close().await;
     println!("Joined team {} as {me}.", team.name);
     for m in &team.members {
@@ -251,6 +372,7 @@ async fn join(dir: &Path, code: &str, me: &str) -> Result<(), Boxed> {
 struct State {
     me: EndpointId,
     dir: PathBuf,
+    team_id: String,
     team: Arc<Mutex<Team>>,
     pending: Arc<Mutex<Option<Pending>>>,
 }
@@ -297,8 +419,7 @@ impl State {
     }
 
     /// A member says hello and shares what it knows. Only members get an answer.
-    fn handle_hello(&self, remote: EndpointId, bytes: &[u8]) -> Result<Lists, String> {
-        let hello: Hello = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    fn handle_hello(&self, remote: EndpointId, hello: &Hello) -> Result<Lists, String> {
         let mut team = self.team.lock().unwrap();
         if hello.team != team.id || !team.is_member(&self.me) {
             return Err("not a member of this team".into());
@@ -358,9 +479,13 @@ fn ok_json<T: Serialize>(value: T) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Debug)]
 struct JoinHandler(State);
-// Also carries the channel that reports connections coming and going, to `run`.
+// Every team this PC is running, by team id, and the channel that reports connections
+// coming and going to `run`.
 #[derive(Clone, Debug)]
-struct HelloHandler(State, mpsc::UnboundedSender<(EndpointId, bool)>);
+struct HelloHandler(Arc<HashMap<String, State>>, mpsc::UnboundedSender<Event>);
+
+/// (team id, member, came online or went offline)
+type Event = (String, EndpointId, bool);
 
 impl ProtocolHandler for JoinHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
@@ -372,18 +497,29 @@ impl ProtocolHandler for JoinHandler {
 }
 
 // A member dialled us and keeps the connection open; every request on it is a
-// member-list swap. While it lives, that member counts as online too.
+// member-list swap for the team named in it. While it lives, that member counts as
+// online in that team too.
 impl ProtocolHandler for HelloHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
-        let mut announced = false;
+        let mut announced: Option<String> = None;
         // accept_bi fails when the connection ends, which ends the loop.
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
             let Ok(bytes) = recv.read_to_end(MAX_MSG).await else {
                 break;
             };
-            let answer = self.0.handle_hello(remote, &bytes).and_then(ok_json);
-            let is_member = self.0.team.lock().unwrap().is_member(&remote);
+            // An unknown team is refused like a stranger.
+            let (answer, state) = match serde_json::from_slice::<Hello>(&bytes) {
+                Ok(hello) => match self.0.get(&hello.team) {
+                    Some(state) => (
+                        state.handle_hello(remote, &hello).and_then(ok_json),
+                        Some(state),
+                    ),
+                    None => (Err("not a member of this team".to_string()), None),
+                },
+                Err(e) => (Err(e.to_string()), None),
+            };
+            let is_member = state.is_some_and(|s| s.team.lock().unwrap().is_member(&remote));
             let reply = answer.unwrap_or_else(|message| {
                 serde_json::to_vec(&Err::<(), _>(message)).expect("a string always serializes")
             });
@@ -394,24 +530,43 @@ impl ProtocolHandler for HelloHandler {
                 conn.closed().await; // let the stranger read the refusal first
                 break;
             }
-            if !announced {
-                announced = true;
-                let _ = self.1.send((remote, true));
+            if announced.is_none() {
+                let team_id = state.expect("a member was found in a team").team_id.clone();
+                let _ = self.1.send((team_id.clone(), remote, true));
+                announced = Some(team_id);
             }
         }
-        if announced {
-            let _ = self.1.send((remote, false));
+        if let Some(team_id) = announced {
+            let _ = self.1.send((team_id, remote, false));
         }
         Ok(())
     }
 }
 
-async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
-    let team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
-    let key: SecretKey = load_or_create_key(dir)?;
+async fn run(root: &Path, invite: bool, want: Option<&str>) -> Result<(), Boxed> {
+    let key: SecretKey = load_or_create_key(root)?;
     let me = key.public();
-    if !team.is_member(&me) {
-        return Err(removed_notice(&team).into());
+    let found = list_teams(root)?;
+    if found.is_empty() {
+        return Err("this PC is not in a team yet".into());
+    }
+    // The invite is for one team, which must still have this PC in it.
+    let invite_idx = if invite {
+        Some(pick_team(&found, want)?)
+    } else {
+        None
+    };
+    let several = found.len() > 1;
+    let mut inactive: HashSet<String> = HashSet::new();
+    for f in found.iter().filter(|f| !f.team.is_member(&me)) {
+        eprintln!("{}", removed_notice(&f.team, &me));
+        inactive.insert(f.team.id.clone());
+    }
+    if inactive.len() == found.len() {
+        return Err("no team to run: this PC is out of all of them".into());
+    }
+    if invite_idx.is_some_and(|i| inactive.contains(&found[i].team.id)) {
+        return Err("this PC is no longer in that team, so it cannot invite anyone to it".into());
     }
     let quic = QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
@@ -423,30 +578,37 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
         .bind()
         .await?;
 
-    let state = State {
-        me,
-        dir: dir.to_path_buf(),
-        team: Arc::new(Mutex::new(team)),
-        pending: Arc::new(Mutex::new(None)),
-    };
-    let (events, mut changes) = mpsc::unbounded_channel();
+    let mut states: HashMap<String, State> = HashMap::new();
+    for f in &found {
+        states.insert(
+            f.team.id.clone(),
+            State {
+                me,
+                dir: f.dir.clone(),
+                team_id: f.team.id.clone(),
+                team: Arc::new(Mutex::new(f.team.clone())),
+                pending: Arc::new(Mutex::new(None)),
+            },
+        );
+    }
+    let join_state = found[invite_idx.unwrap_or(0)].team.id.clone();
+    let join_state = states[&join_state].clone();
+    let states = Arc::new(states);
+    let (events, mut changes) = mpsc::unbounded_channel::<Event>();
     let router = Router::builder(endpoint.clone())
-        .accept(JOIN_ALPN, JoinHandler(state.clone()))
-        .accept(HELLO_ALPN, HelloHandler(state.clone(), events.clone()))
+        .accept(JOIN_ALPN, JoinHandler(join_state.clone()))
+        .accept(HELLO_ALPN, HelloHandler(states.clone(), events.clone()))
         .spawn();
 
-    state.set_my_addr(me, endpoint.addr());
-
-    if invite {
+    if invite_idx.is_some() {
         let secret = random_hex(16);
         let expires = now() + INVITE_SECS;
-        *state.pending.lock().unwrap() = Some(Pending {
+        *join_state.pending.lock().unwrap() = Some(Pending {
             secret: secret.clone(),
             expires,
         });
-        let team_id = state.team.lock().unwrap().id.clone();
         let code = Invite {
-            team: team_id,
+            team: join_state.team_id.clone(),
             secret,
             expires,
             addr: endpoint.addr(),
@@ -458,28 +620,42 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
     eprintln!("Running. Ctrl-C to stop.");
 
     // Everyone dials everyone, so a pair has two connections; either one keeps the other online.
-    let mut dialing: HashSet<EndpointId> = HashSet::new();
-    // Connections alive per member, ours to them and theirs to us. Online means at least one:
+    // One connection per member and team.
+    let mut dialing: HashSet<(String, EndpointId)> = HashSet::new();
+    // Connections alive per member and team, ours to them and theirs to us. Online means at least one:
     // if only one direction can get through (a firewall), the member still shows as online.
-    let mut links: HashMap<EndpointId, u32> = HashMap::new();
+    let mut links: HashMap<(String, EndpointId), u32> = HashMap::new();
     let mut tick = tokio::time::interval(RETRY);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
-                state.reload_removals();
-                if !state.team.lock().unwrap().is_member(&me) {
-                    eprintln!("{}", removed_notice(&state.team.lock().unwrap()));
+                let mut active = 0;
+                for state in states.values() {
+                    state.reload_removals();
+                    let team_id = &state.team_id;
+                    if !state.team.lock().unwrap().is_member(&me) {
+                        // A team we left or were removed from is skipped; the others go on.
+                        if inactive.insert(team_id.clone()) {
+                            eprintln!("{}", removed_notice(&state.team.lock().unwrap(), &me));
+                        }
+                        continue;
+                    }
+                    active += 1;
+                    state.set_my_addr(me, endpoint.addr());
+                    let members = state.team.lock().unwrap().members.clone();
+                    for m in members.iter().filter(|m| m.id() != me) {
+                        if dialing.insert((team_id.clone(), m.id())) {
+                            tokio::spawn(keep_link(endpoint.clone(), state.clone(), m.id(), events.clone()));
+                        }
+                    }
+                }
+                if active == 0 {
                     break;
                 }
-                state.set_my_addr(me, endpoint.addr());
-                let members = state.team.lock().unwrap().members.clone();
-                for m in members.iter().filter(|m| m.id() != me && dialing.insert(m.id())) {
-                    tokio::spawn(keep_link(endpoint.clone(), state.clone(), m.id(), events.clone()));
-                }
             }
-            Some((id, is_online)) = changes.recv() => {
-                let count = links.entry(id).or_insert(0);
+            Some((team_id, id, is_online)) = changes.recv() => {
+                let count = links.entry((team_id.clone(), id)).or_insert(0);
                 if is_online {
                     *count += 1;
                 } else {
@@ -487,8 +663,9 @@ async fn run(dir: &Path, invite: bool) -> Result<(), Boxed> {
                 }
                 // Print only when the count goes between 0 and 1.
                 if (is_online && *count == 1) || (!is_online && *count == 0) {
-                    let name = state.team.lock().unwrap().name_of(&id);
-                    println!("{}: {name}", if is_online { "online" } else { "offline" });
+                    let team = states[&team_id].team.lock().unwrap();
+                    let label = if several { format!(" ({})", team.name) } else { String::new() };
+                    println!("{}: {}{label}", if is_online { "online" } else { "offline" }, team.name_of(&id));
                 }
             }
         }
@@ -503,7 +680,7 @@ async fn keep_link(
     endpoint: Endpoint,
     state: State,
     id: EndpointId,
-    events: mpsc::UnboundedSender<(EndpointId, bool)>,
+    events: mpsc::UnboundedSender<Event>,
 ) {
     loop {
         // If we were removed there is nobody left to connect to.
@@ -543,7 +720,7 @@ async fn keep_link(
                         last_swap = Some(Instant::now());
                         if !announced {
                             announced = true;
-                            let _ = events.send((id, true));
+                            let _ = events.send((state.team_id.clone(), id, true));
                         }
                     }
                     tokio::select! {
@@ -552,7 +729,7 @@ async fn keep_link(
                     }
                 }
                 if announced {
-                    let _ = events.send((id, false));
+                    let _ = events.send((state.team_id.clone(), id, false));
                 }
             }
         }

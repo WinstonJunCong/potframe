@@ -103,11 +103,15 @@ impl Drop for Running {
 }
 
 #[test]
-fn create_then_members_works_offline_and_one_team_per_pc() {
+fn create_then_members_works_offline_and_a_pc_can_have_several_teams() {
     let a = tempfile::tempdir().unwrap();
     run_ok(a.path(), &["create", "studio", "alice"]);
     assert!(run_ok(a.path(), &["members"]).contains("alice"));
-    assert!(run_err(a.path(), &["create", "other", "alice"]).contains("already"));
+    // A second team is fine, even with the same name; both are listed.
+    run_ok(a.path(), &["create", "other", "alice"]);
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let teams = run_ok(a.path(), &["teams"]);
+    assert_eq!(teams.matches("you: alice  1 members").count(), 3, "{teams}");
 }
 
 #[test]
@@ -128,7 +132,7 @@ fn join_with_code_then_code_is_dead_and_everyone_sees_each_other_online() {
     // Same code again: refused, and nothing is stored on the second PC.
     let err = run_err(c.path(), &["join", &code, "carol"]);
     assert!(err.contains("already used"), "{err}");
-    assert!(!c.path().join("team.json").exists());
+    assert!(!c.path().join("teams").exists());
 
     // Garbage is not a code.
     assert!(
@@ -142,7 +146,7 @@ fn join_with_code_then_code_is_dead_and_everyone_sees_each_other_online() {
 
     // The key never shows up in the team file.
     let key = std::fs::read(a.path().join("key")).unwrap();
-    let team = std::fs::read(a.path().join("team.json")).unwrap();
+    let team = std::fs::read(a.path().join("teams/studio/team.json")).unwrap();
     assert!(!team.windows(32).any(|w| w == key.as_slice()));
 
     // Bob stops: alice sees him go offline.
@@ -279,7 +283,7 @@ fn leaving_tells_the_members_and_a_fresh_invite_brings_the_pc_back() {
     alice.wait_for("offline: bob");
     carol.wait_for("offline: bob");
     bob.wait_exit();
-    assert!(run_ok(a.path(), &["members"]).contains("(removed)"));
+    assert!(run_ok(a.path(), &["members"]).contains("(left)"));
     assert!(run_ok(b.path(), &["members"]).contains("no longer"));
     assert!(run_err(b.path(), &["run"]).contains("new invite code"));
     // Leaving again is refused, and the key and folder are kept.
@@ -311,6 +315,7 @@ fn leaving_with_no_run_going_still_reaches_a_member_who_passes_it_on() {
     let mut carol = Running::start(c.path(), &[]);
     alice.wait_for("online: bob");
     alice.wait_for("online: carol");
+    carol.wait_for("online: bob");
     // Bob's `run` is stopped, so only `leave` itself can tell anyone.
     drop(bob);
     alice.wait_for("offline: bob");
@@ -318,6 +323,171 @@ fn leaving_with_no_run_going_still_reaches_a_member_who_passes_it_on() {
 
     run_ok(b.path(), &["leave"]);
     // Alice and carol are both reachable, and each ends up knowing.
-    wait_members(a.path(), "(removed)");
-    wait_members(c.path(), "(removed)");
+    wait_members(a.path(), "(left)");
+    wait_members(c.path(), "(left)");
+}
+
+/// The folder names under `teams/`.
+fn team_folders(home: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home.join("teams"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn an_old_single_team_file_moves_into_its_team_folder_once() {
+    let a = tempfile::tempdir().unwrap();
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let key = std::fs::read(a.path().join("key")).unwrap();
+    // Put it back the way an older program kept it.
+    std::fs::rename(
+        a.path().join("teams/studio/team.json"),
+        a.path().join("team.json"),
+    )
+    .unwrap();
+    std::fs::remove_dir(a.path().join("teams/studio")).unwrap();
+    std::fs::remove_dir(a.path().join("teams")).unwrap();
+
+    assert!(run_ok(a.path(), &["teams"]).contains("studio  you: alice"));
+    assert!(!a.path().join("team.json").exists());
+    assert!(a.path().join("teams/studio/team.json").exists());
+    assert_eq!(std::fs::read(a.path().join("key")).unwrap(), key);
+    // The next start finds nothing to move and changes nothing.
+    assert!(run_ok(a.path(), &["members"]).contains("alice"));
+    assert_eq!(team_folders(a.path()), ["studio"]);
+}
+
+#[test]
+fn missing_words_name_the_command_and_show_only_its_usage() {
+    let a = tempfile::tempdir().unwrap();
+    let out = cmd(a.path()).args(["join", "pf1-abc"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("join needs an invite code and your name"),
+        "{err}"
+    );
+    assert!(
+        err.contains("join <invite-code> <your-name>") && !err.contains("create"),
+        "{err}"
+    );
+    // An unknown command lists the commands.
+    let out = cmd(a.path()).arg("frobnicate").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("unknown command frobnicate") && err.contains("leave"),
+        "{err}"
+    );
+    // --team where it does not belong, and without a name.
+    assert!(
+        run_err(a.path(), &["create", "x", "y", "--team", "z"]).contains("does not take --team")
+    );
+    assert!(run_err(a.path(), &["members", "--team"]).contains("--team needs"));
+}
+
+#[test]
+fn choosing_a_team_with_one_two_and_clashing_names() {
+    let a = tempfile::tempdir().unwrap();
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    // One team: --team is optional.
+    assert!(run_ok(a.path(), &["members"]).contains("team: studio"));
+    assert!(run_ok(a.path(), &["members", "--team", "studio"]).contains("team: studio"));
+    // A second team with the same name gets an id suffix on its folder.
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    run_ok(a.path(), &["create", "class", "alice"]);
+    let folders = team_folders(a.path());
+    assert_eq!(folders.len(), 3, "{folders:?}");
+    let suffixed = folders.iter().find(|f| f.starts_with("studio-")).unwrap();
+    let id_start = &suffixed["studio-".len()..];
+
+    // Without --team, `members` lists every team; `remove` and `leave` need one.
+    let all = run_ok(a.path(), &["members"]);
+    assert_eq!(all.matches("team: ").count(), 3, "{all}");
+    let err = run_err(a.path(), &["remove", "bob"]);
+    assert!(
+        err.contains("several teams") && err.contains("class") && err.contains("studio"),
+        "{err}"
+    );
+    assert!(run_err(a.path(), &["leave"]).contains("several teams"));
+    assert!(run_err(a.path(), &["run", "--invite"]).contains("several teams"));
+    // A name matching two teams stops and lists them; the start of an id picks one.
+    let err = run_err(a.path(), &["members", "--team", "studio"]);
+    assert!(
+        err.contains("several teams match studio") && err.contains(id_start),
+        "{err}"
+    );
+    let one = run_ok(a.path(), &["members", "--team", id_start]);
+    assert_eq!(one.matches("team: ").count(), 1, "{one}");
+    assert!(run_err(a.path(), &["members", "--team", "nope"]).contains("no team matches nope"));
+    // A team that is picked and has no such member.
+    assert!(
+        run_err(a.path(), &["remove", "bob", "--team", "class"]).contains("no member called bob")
+    );
+}
+
+#[test]
+fn a_pc_in_two_teams_runs_both_and_leaving_one_leaves_the_other_online() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    // Alice runs studio and carol runs class; bob is in both, under a different name in each.
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    run_ok(c.path(), &["create", "class", "carol"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut carol = Running::start(c.path(), &["--invite"]);
+    let code = carol.first_line();
+    run_ok(b.path(), &["join", &code, "robert"]);
+    // The class code was used up; joining the same team again says so before anything is sent.
+    assert!(run_err(b.path(), &["join", &code, "robert"]).contains("already"));
+
+    let teams = run_ok(b.path(), &["teams"]);
+    assert!(teams.contains("studio  you: bob  2 members"), "{teams}");
+    assert!(teams.contains("class  you: robert  2 members"), "{teams}");
+    let members = run_ok(b.path(), &["members"]);
+    assert!(
+        members.contains("team: studio") && members.contains("team: class"),
+        "{members}"
+    );
+    let key = std::fs::read(b.path().join("key")).unwrap();
+
+    // One run serves both, with the team on each line.
+    let mut bob = Running::start(b.path(), &[]);
+    bob.wait_for("online: alice (studio)");
+    bob.wait_for("online: carol (class)");
+    alice.wait_for("online: bob");
+    carol.wait_for("online: robert");
+
+    // Bob leaves studio only.
+    run_ok(b.path(), &["leave", "--team", "studio"]);
+    alice.wait_for("offline: bob");
+    bob.wait_for("offline: alice (studio)");
+    let teams = run_ok(b.path(), &["teams"]);
+    assert!(
+        teams.contains("studio  you: bob  1 members  (left)"),
+        "{teams}"
+    );
+    assert!(teams.contains("class  you: robert  2 members\n"), "{teams}");
+    // Class is untouched: bob is still running and still online there.
+    std::thread::sleep(Duration::from_secs(4));
+    while let Ok(l) = carol.lines.try_recv() {
+        carol.seen.push(l);
+    }
+    assert!(bob.child.try_wait().unwrap().is_none(), "bob's run stopped");
+    assert!(
+        !carol.seen.iter().any(|l| l.starts_with("offline")),
+        "{:?}",
+        carol.seen
+    );
+    assert_eq!(std::fs::read(b.path().join("key")).unwrap(), key);
+    // Leaving class too leaves nothing to run.
+    run_ok(b.path(), &["leave", "--team", "class"]);
+    bob.wait_exit();
+    assert!(run_err(b.path(), &["run"]).contains("out of all of them"));
 }
