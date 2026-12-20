@@ -1,10 +1,12 @@
 name: release
 
-# Only on version tags (v0.1.0). Runs build.yml first; if every build and test
+# On version tags (v0.1.0), or by hand on a tag. Runs build.yml first; if every build and test
 # passes, publishes its four files on a GitHub Release.
 on:
   push:
     tags: ["v*"]
+  # Started by auto-tag.yml, because a tag pushed with the built-in token starts nothing.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,6 +16,8 @@ jobs:
     uses: ./.github/workflows/build.yml
 
   publish:
+    # A by-hand run on a branch would name the release after the branch.
+    if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-22.04
     permissions:

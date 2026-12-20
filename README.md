@@ -34,6 +34,8 @@ cargo run --release -- path/to/folder
 
 Prebuilt `potframe-send` and `potframe-team` programs for Windows and Linux are published on the Releases page when a version is tagged. Every pull request also builds them: open the pull request's checks, then the `build` run, and download the files under Artifacts. You can start the same build by hand from the Actions tab (`build`, Run workflow, pick a branch). `potframe-render` also needs Blender installed.
 
+**Making a release:** raise the version in all four `potframe-*/Cargo.toml` files (and their `Cargo.lock` entries) in a pull request. When it is merged to `main`, the `auto-tag` workflow creates the `v<version>` tag, and the `release` workflow builds and publishes the four files. If the version is not raised, nothing is tagged. The four programs must share one version.
+
 ## How development works
 
 Every feature starts as an [OpenSpec](https://github.com/Fission-AI/OpenSpec) change in [`openspec/changes`](openspec/changes) (proposal, spec, design, tasks) before any code is written. See [CONTRIBUTING.md](CONTRIBUTING.md) for branches, commit titles, pull requests and code style.
