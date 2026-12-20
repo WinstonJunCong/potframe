@@ -76,6 +76,18 @@ impl Running {
         panic!("never saw {want:?}; saw {:?}", self.seen);
     }
 
+    /// Wait for the program to end by itself.
+    fn wait_exit(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("the program did not stop; saw {:?}", self.seen);
+    }
+
     fn first_line(&mut self) -> String {
         let l = self.lines.recv_timeout(Duration::from_secs(20)).unwrap();
         self.seen.push(l.clone());
@@ -163,4 +175,66 @@ fn member_invited_by_another_member_becomes_known_to_the_first() {
     // Alice never met carol directly; she learns her through bob.
     alice.wait_for("online: carol");
     carol.wait_for("online: alice");
+}
+
+#[test]
+fn removed_member_is_cut_off_everywhere_and_can_return_with_a_fresh_invite() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &["--invite"]);
+    run_ok(c.path(), &["join", &bob.first_line(), "carol"]);
+    let mut carol = Running::start(c.path(), &[]);
+    alice.wait_for("online: bob");
+    alice.wait_for("online: carol");
+    carol.wait_for("online: bob");
+
+    // You cannot remove yourself or someone who is not there.
+    assert!(run_err(a.path(), &["remove", "alice"]).contains("yourself"));
+    assert!(run_err(a.path(), &["remove", "dave"]).contains("no member"));
+
+    // Alice removes bob while everyone is running.
+    run_ok(a.path(), &["remove", "bob"]);
+    assert!(run_ok(a.path(), &["members"]).contains("(removed)"));
+    alice.wait_for("offline: bob");
+    // Carol hears it from alice and drops bob too, though bob still has his key.
+    carol.wait_for("offline: bob");
+    // Bob is told before alice lets go: his run stops by itself and he knows he is out.
+    bob.wait_exit();
+    assert!(run_ok(b.path(), &["members"]).contains("no longer"));
+    assert!(run_err(b.path(), &["run"]).contains("new invite code"));
+
+    // Back with a fresh code. Bob's old team file and key are still there.
+    drop(alice);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &[]);
+    alice.wait_for("online: bob");
+    bob.wait_for("online: alice");
+}
+
+#[test]
+fn a_pc_that_was_offline_learns_it_was_removed_when_it_next_connects() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let bob = Running::start(b.path(), &[]);
+    alice.wait_for("online: bob");
+
+    // Bob goes away, then alice removes him, so he cannot be told directly.
+    drop(bob);
+    alice.wait_for("offline: bob");
+    run_ok(a.path(), &["remove", "bob"]);
+    assert!(!run_ok(b.path(), &["members"]).contains("no longer"));
+
+    // When bob comes back, alice answers his hello with the removals.
+    let mut bob = Running::start(b.path(), &[]);
+    bob.wait_exit();
+    assert!(run_ok(b.path(), &["members"]).contains("no longer"));
 }
