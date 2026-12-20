@@ -391,6 +391,13 @@ pub fn save_merged(dir: &Path, team: &mut Team) -> Result<(), String> {
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
     secure_dir(dir)?;
+    // A team folder sits in `teams/`, which is made on the way and has to be private too.
+    if let Some(teams) = dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "teams"))
+    {
+        secure_dir(teams)?;
+    }
     let tmp = dir.join("team.json.tmp");
     let json = serde_json::to_vec_pretty(team).expect("a team always serializes");
     fs::write(&tmp, json).map_err(err)?;
