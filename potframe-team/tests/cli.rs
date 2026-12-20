@@ -491,3 +491,27 @@ fn a_pc_in_two_teams_runs_both_and_leaving_one_leaves_the_other_online() {
     bob.wait_exit();
     assert!(run_err(b.path(), &["run"]).contains("out of all of them"));
 }
+
+#[test]
+fn a_new_pc_joining_is_not_shown_members_that_were_removed() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    drop(alice);
+    run_ok(a.path(), &["remove", "bob"]);
+
+    // Carol joins after the removal: she gets two live members and no trace of bob in the list.
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    let out = run_ok(c.path(), &["join", &alice.first_line(), "carol"]);
+    assert!(out.contains("alice") && out.contains("carol"), "{out}");
+    assert!(!out.contains("bob"), "join listed a removed member: {out}");
+    assert!(run_ok(c.path(), &["teams"]).contains("2 members"));
+    // The removal itself did reach her: members still shows bob, marked.
+    assert!(run_ok(c.path(), &["members"]).contains("bob"));
+    assert!(run_ok(c.path(), &["members"]).contains("(removed)"));
+}

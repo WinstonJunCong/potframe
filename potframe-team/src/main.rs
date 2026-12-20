@@ -360,7 +360,8 @@ async fn join(root: &Path, code: &str, me: &str) -> Result<(), Boxed> {
     save_team(&dir, &team)?;
     endpoint.close().await;
     println!("Joined team {} as {me}.", team.name);
-    for m in &team.members {
+    // Only current members; a removed one is still in the file, with its removal, but is not listed.
+    for m in team.members.iter().filter(|m| team.is_member(&m.id())) {
         println!("  {}  {}", m.name, m.id().fmt_short());
     }
     Ok(())
