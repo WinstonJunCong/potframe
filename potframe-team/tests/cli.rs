@@ -238,3 +238,86 @@ fn a_pc_that_was_offline_learns_it_was_removed_when_it_next_connects() {
     bob.wait_exit();
     assert!(run_ok(b.path(), &["members"]).contains("no longer"));
 }
+
+/// Run `members` on `home` until its output contains `want` (or time runs out).
+fn wait_members(home: &std::path::Path, want: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if run_ok(home, &["members"]).contains(want) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    panic!(
+        "`members` never showed {want:?}: {}",
+        run_ok(home, &["members"])
+    );
+}
+
+#[test]
+fn leaving_tells_the_members_and_a_fresh_invite_brings_the_pc_back() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &["--invite"]);
+    run_ok(c.path(), &["join", &bob.first_line(), "carol"]);
+    let mut carol = Running::start(c.path(), &[]);
+    alice.wait_for("online: bob");
+    alice.wait_for("online: carol");
+    carol.wait_for("online: bob");
+    let key_before = std::fs::read(b.path().join("key")).unwrap();
+
+    // Bob leaves while his `run` is going and he is connected to both.
+    let out = run_ok(b.path(), &["leave"]);
+    assert!(out.contains("Left team studio"), "{out}");
+    // Both hear it, and bob's own `run` steps out.
+    alice.wait_for("offline: bob");
+    carol.wait_for("offline: bob");
+    bob.wait_exit();
+    assert!(run_ok(a.path(), &["members"]).contains("(removed)"));
+    assert!(run_ok(b.path(), &["members"]).contains("no longer"));
+    assert!(run_err(b.path(), &["run"]).contains("new invite code"));
+    // Leaving again is refused, and the key and folder are kept.
+    assert!(run_err(b.path(), &["leave"]).contains("not in team"));
+    assert_eq!(std::fs::read(b.path().join("key")).unwrap(), key_before);
+
+    // A fresh invite brings him back with the same key.
+    drop(alice);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &[]);
+    alice.wait_for("online: bob");
+    bob.wait_for("online: alice");
+    assert_eq!(std::fs::read(b.path().join("key")).unwrap(), key_before);
+}
+
+#[test]
+fn leaving_with_no_run_going_still_reaches_a_member_who_passes_it_on() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    let mut alice = Running::start(a.path(), &["--invite"]);
+    run_ok(b.path(), &["join", &alice.first_line(), "bob"]);
+    let mut bob = Running::start(b.path(), &["--invite"]);
+    run_ok(c.path(), &["join", &bob.first_line(), "carol"]);
+    let mut carol = Running::start(c.path(), &[]);
+    alice.wait_for("online: bob");
+    alice.wait_for("online: carol");
+    // Bob's `run` is stopped, so only `leave` itself can tell anyone.
+    drop(bob);
+    alice.wait_for("offline: bob");
+    carol.wait_for("offline: bob");
+
+    run_ok(b.path(), &["leave"]);
+    // Alice and carol are both reachable, and each ends up knowing.
+    wait_members(a.path(), "(removed)");
+    wait_members(c.path(), "(removed)");
+}

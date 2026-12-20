@@ -43,7 +43,7 @@ struct JoinRequest {
     addr: EndpointAddr,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Hello {
     team: String,
     members: Vec<Member>,
@@ -70,6 +70,7 @@ async fn main() {
         ["create", team, me] => create(&dir, team, me),
         ["members"] => members(&dir),
         ["remove", name] => remove(&dir, name),
+        ["leave"] => leave(&dir).await,
         ["join", code, me] => join(&dir, code, me).await,
         ["run"] => run(&dir, false).await,
         ["run", "--invite"] => run(&dir, true).await,
@@ -79,7 +80,8 @@ async fn main() {
                  potframe-team run [--invite]\n       \
                  potframe-team join <invite-code> <your-name>\n       \
                  potframe-team members\n       \
-                 potframe-team remove <name>"
+                 potframe-team remove <name>\n       \
+                 potframe-team leave"
             );
             process::exit(2);
         }
@@ -137,6 +139,54 @@ fn remove(dir: &Path, name: &str) -> Result<(), Boxed> {
     team.remove(name, &me, now())?;
     save_team(dir, &team)?;
     println!("Removed {name}. They need a new invite code to come back.");
+    Ok(())
+}
+
+/// Leave the team. The removal is written first, so it holds even if nobody can be reached.
+/// Then every member we can reach gets one last list swap that carries it, as a removal does
+/// in `run`; the others hear it from those members, and a PC that was offline hears it with
+/// its next list swap. The key and the folder stay, so a fresh invite code brings this PC back.
+/// shortcut: a member that does not answer within a few seconds is skipped and not retried;
+/// upgrade to retrying in the background if a team shows a stale member for too long.
+async fn leave(dir: &Path) -> Result<(), Boxed> {
+    let mut team = load_team(dir)?.ok_or("this PC is not in a team yet")?;
+    let key = load_or_create_key(dir)?;
+    team.leave(&key.public(), now())?;
+    save_team(dir, &team)?;
+    println!("Left team {}. Telling the other members...", team.name);
+
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(key)
+        .bind()
+        .await?;
+    let hello = Hello {
+        team: team.id.clone(),
+        members: team.members.clone(),
+        removed: team.removed.clone(),
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for m in team.members.iter().filter(|m| team.is_member(&m.id())) {
+        let (endpoint, addr, hello) = (endpoint.clone(), m.addr.clone(), hello.clone());
+        tasks.spawn(async move {
+            let Ok(Ok(conn)) =
+                tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, HELLO_ALPN)).await
+            else {
+                return false;
+            };
+            let told = tokio::time::timeout(CONNECT_TIMEOUT, exchange::<_, Lists>(&conn, &hello))
+                .await
+                .is_ok_and(|r| r.is_ok());
+            conn.close(0u32.into(), b"left");
+            told
+        });
+    }
+    let (mut told, mut tried) = (0, 0);
+    while let Some(done) = tasks.join_next().await {
+        tried += 1;
+        told += usize::from(done.unwrap_or(false));
+    }
+    endpoint.close().await;
+    println!("Told {told} of {tried} members. To come back, ask a member for a new invite code.");
     Ok(())
 }
 

@@ -94,9 +94,18 @@ impl Team {
             .find(|m| m.name == name && self.is_member(&m.id()));
         let id = found.ok_or(format!("no member called {name}"))?.id();
         if id == *me {
-            return Err("you cannot remove yourself; to leave, delete your potframe folder".into());
+            return Err("you cannot remove yourself; to leave, run: potframe-team leave".into());
         }
         self.note_removed(Removed { id, at });
+        Ok(())
+    }
+
+    /// This PC leaves: its own removal, which spreads like any other. Fails if it is already out.
+    pub fn leave(&mut self, me: &EndpointId, at: u64) -> Result<(), String> {
+        if !self.is_member(me) {
+            return Err(format!("this PC is not in team {}", self.name));
+        }
+        self.note_removed(Removed { id: *me, at });
         Ok(())
     }
 
@@ -539,6 +548,27 @@ mod tests {
                 .contains("no member")
         );
         assert!(team.removed.is_empty());
+    }
+
+    #[test]
+    fn leaving_is_a_removal_of_yourself_and_spreads_like_one() {
+        let (mut team, a, b, c) = team_of_three();
+        let mut bobs = team.clone();
+        bobs.leave(&b, 100).unwrap();
+        assert!(!bobs.is_member(&b));
+        assert!(team.merge_removed(&bobs.removed));
+        assert!(!team.is_member(&b) && team.is_member(&a) && team.is_member(&c));
+        // Leaving twice, or after being removed, is refused.
+        assert!(bobs.leave(&b, 200).unwrap_err().contains("not in team"));
+        assert!(team.leave(&b, 200).is_err());
+    }
+
+    #[test]
+    fn joining_again_after_leaving_makes_a_member_again() {
+        let (mut team, _, b, _) = team_of_three();
+        team.leave(&b, 100).unwrap();
+        team.add_joined("bob".into(), EndpointAddr::new(b), 150);
+        assert!(team.is_member(&b));
     }
 
     #[test]
