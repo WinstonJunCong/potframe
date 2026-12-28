@@ -43,3 +43,4 @@
 - [ ] 5.3 Manual, two PCs: README steps 1 to 12 with `run` left going on both while the other commands run. On Windows also: an elevated command with a normal agent; closing the agent's window; a PC upgrading from `%APPDATA%`. Record the result in the PR.
 - [ ] 5.4 Fix `add-multi-team`'s delta: move its MODIFIED requirement into `specs/team-membership/spec.md` under the name `add-team-invites` uses ("Create a team"), then check `openspec validate add-multi-team --strict` gives no archive warning.
 - [ ] 5.5 When archiving: `add-team-invites`, `add-team-removal`, `add-job-security`, `add-multi-team`, then this change.
+- [ ] 5.6 `team-net` passes with `run` as the agent; add leaving and rejoining across machines to it (no restart needed once `run --invite` asks the agent). Verify: the `team-net` run on the PR.
