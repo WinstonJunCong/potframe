@@ -1,4 +1,4 @@
-name: build
+name: build # auto-tag.yml starts on this name: rename both together
 
 # Builds and tests potframe-send and potframe-team for Windows and Linux and keeps them as
 # downloadable artifacts, and runs the tests of potframe-hash and potframe-render on both. Runs on pull requests, on pushes to main, by hand
@@ -61,6 +61,7 @@ jobs:
   # potframe-hash and potframe-render are not released yet, so they are only tested here.
   test:
     strategy:
+      fail-fast: false # each program reports its own result
       matrix:
         os: [windows-latest, ubuntu-22.04]
         program: [potframe-hash, potframe-render]

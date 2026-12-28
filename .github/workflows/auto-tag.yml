@@ -14,17 +14,18 @@ permissions:
   contents: write
   actions: write
 
-# Two builds finishing close together must not both try to push the same tag.
-concurrency: auto-tag
-
 jobs:
   tag:
-    # Only a push to main in this repository whose whole build passed (not a pull request
-    # from a branch that happens to be called main).
+    # Only a build of main in this repository (a push, or "Run workflow" on main) that passed
+    # whole; not a pull request from a branch that happens to be called main.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch') &&
       github.event.workflow_run.head_repository.full_name == github.repository
+    # Two builds finishing close together must not both try to push the same tag. At job level,
+    # so runs skipped by the `if` above never take a waiting run's place.
+    concurrency: auto-tag
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -50,7 +51,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
-            echo "v$VERSION already exists, nothing to do"
+            # An earlier run may have pushed the tag and then failed to start the release.
+            if gh release view "v$VERSION" >/dev/null 2>&1; then
+              echo "v$VERSION already exists, nothing to do"
+            else
+              echo "v$VERSION exists without a release, starting it"
+              gh workflow run release.yml --ref "v$VERSION"
+            fi
             exit 0
           fi
           # The commit that was built and tested, even if main has moved on since.
