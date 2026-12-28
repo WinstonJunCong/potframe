@@ -18,6 +18,7 @@ The research Doc "Deadline vs PotFrame: what to copy" recommends Deadline's Laun
 - With no agent running, every command works as it does today, under a lock so it can never write at the same time as an agent.
 - A lock file proves an agent is alive, so there is never more than one per data folder.
 - The agent shuts down cleanly on Ctrl-C, on closing the window, and on logoff or shutdown.
+- PotFrame's own data folder must stay on the PC's own disk: `run` warns when it is on a network drive, and the README warns against sync apps. Project files on a shared drive are not affected.
 - No change to the network protocols (`potframe/join/0`, `potframe/hello/0`) or the team file format.
 
 Out of scope: starting the agent at login or as a system service, a `stop` command (comes with start-at-login), an online mark in `members`, a render loop, owner controls (allow rendering, stop after this frame), a tray icon, structured output for other programs, OpenJD.

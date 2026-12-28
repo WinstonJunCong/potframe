@@ -6,6 +6,8 @@
 - [ ] 1.3 Remove the polling in `reload_removals`; keep the re-read in `save_merged` and update its comment. Verify: existing removal tests still pass.
 - [ ] 1.4 20 s timeout on `join`'s request to the inviter, with and without an agent. Verify: unit or integration test against an address that never answers.
 
+- [ ] 1.5 `run` warns at start when the data folder is on a network drive (Windows UNC path or `DRIVE_REMOTE`; Linux mount type from `/proc/self/mountinfo` in the known network list). Verify: unit tests for the Linux mount lookup on sample mountinfo lines (local, `nfs4`, `cifs`, a nested local mount under a network one) and for the Windows UNC path check.
+
 ## 2. Local channel
 - [ ] 2.1 tokio `net` feature. Linux: `agent.sock` in the data folder, peer user id check, clear error when the path is too long. Verify: unit tests for the path-length check and the user id check; manual check from a second Linux user.
 - [ ] 2.2 Windows: random pipe name, access list from the token user's SID only, remote clients refused, first instance; client with identification-only security and a server pid check against `agent.json`. `windows-sys` as a direct Windows-only dependency. Verify: unit test for the access list text; integration test that a pipe served by another process is refused.
@@ -23,7 +25,7 @@
 - [ ] 4.1 Every command keeps today's behaviour under the lock when no agent runs. Verify: the existing integration tests pass unchanged with no agent started.
 
 ## 5. Docs and checks
-- [ ] 5.1 README: `run` is the agent, the commands ask it, the new files in the data folder, what happens without it, and "stop run before updating". Verify: commands match the CLI.
+- [ ] 5.1 README: `run` is the agent, the commands ask it, the new files in the data folder, what happens without it, "stop run before updating", and not to put the data folder in OneDrive, Dropbox, Google Drive or a network drive (project files are fine anywhere). Verify: commands match the CLI.
 - [ ] 5.2 `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` clean; `openspec validate add-team-agent --strict` passes.
 - [ ] 5.3 Manual, two PCs: README steps 1 to 12 with `run` left going on both while the other commands run. On Windows, also open the pipe from a second user account and see it refused. Record the result in the PR.
 - [ ] 5.4 When archiving: archive `add-team-invites`, `add-team-removal` and `add-multi-team` first, then this change.

@@ -108,3 +108,18 @@ On Ctrl-C, on closing its window, on logoff or shutdown on Windows, and on SIGTE
 #### Scenario: Ctrl-C
 - **WHEN** the agent is running, connected to bob, and the user presses Ctrl-C
 - **THEN** bob sees this PC go offline without waiting for the 12 second timeout, and a following `members` works on the files without an agent
+
+### Requirement: Data folder on the PC's own disk
+PotFrame's data folder, which holds the key and the team files, SHALL be kept on the PC's own disk; this SHALL NOT restrict where scenes, textures or renders are kept. At start, `run` SHALL warn, then carry on, when the data folder is on a network drive. The README SHALL warn against putting the data folder in a network drive or a sync app such as OneDrive or Dropbox.
+
+#### Scenario: Data folder on a network drive
+- **WHEN** `POTFRAME_HOME` points to a folder on a network share and the user starts `run`
+- **THEN** `run` prints the warning and then runs as usual
+
+#### Scenario: Data folder on the local disk
+- **WHEN** the data folder is in its default place on the PC's own disk and the user starts `run`
+- **THEN** no warning is printed
+
+#### Scenario: Project files on a shared drive
+- **WHEN** the data folder is local and the user's scenes are on a shared project drive
+- **THEN** no warning is printed

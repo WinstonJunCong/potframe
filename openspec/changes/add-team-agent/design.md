@@ -20,6 +20,14 @@ Today `run`, `remove`, `leave` and `join` each open the team files, and `join` a
 ### One agent per data folder
 The data folder (`POTFRAME_HOME`, else the usual place) is the unit, not the user. In normal use that is one per user per PC; the integration tests already use `POTFRAME_HOME` to play two PCs on one machine and keep doing so.
 
+### The data folder stays on the PC's own disk
+- Scope: only PotFrame's own data folder (`key`, `teams/`, the agent files). Scenes, textures and renders on a shared project drive are not affected; where they live is up to the studio.
+- Why: the lock only means "one agent" when one PC owns the folder. On a network drive or in a sync app (OneDrive, Dropbox, Google Drive), two PCs can each take the lock on their own copy and both run an agent with the same key, and the sync app can overwrite one PC's team file with the other's.
+- **Check: `run` warns, it does not refuse.** At start, if the data folder is on a network drive, `run` prints that the folder should be on this PC's own disk and why, then carries on. Refusing was the alternative, rejected because school and office PCs often keep the whole home folder on a network share: refusing would lock those people out with nothing they can change, while the real danger needs two PCs using the same folder at once.
+- How: on Windows, a `\\server\share` path or `GetDriveTypeW` saying `DRIVE_REMOTE` (the `windows-sys` dependency in "The local channel" below). On Linux, the file system type of the folder's mount from `/proc/self/mountinfo` (longest matching mount point) is one of `nfs`, `nfs4`, `cifs`, `smb3`, `smbfs`, `fuse.sshfs`, `9p`. No new crate.
+- Sync apps keep folders on the local disk and cannot be detected reliably, so they get a README warning only: do not move the data folder into OneDrive, Dropbox, Google Drive or a network drive.
+- `shortcut: only known network file system types are detected; extend the list if someone hits one that is missing.`
+
 ### The lock decides who writes
 - `agent.lock` in the data folder. The agent holds an exclusive lock on it for as long as it lives, with `std::fs::File::try_lock` (in std since Rust 1.89; no new crate). The system drops the lock when the process ends, crash included. On Windows the release after a kill can take a moment; the wait below covers it.
 - **Order for every command:** make the data folder private (`secure_dir`), take or test the lock, and only then anything else. Moving an old `team.json` (`migrate_old_layout`, called by `list_teams`) and fixing permissions inside the tree change files, so they happen only while holding the lock, never on the way to asking an agent.
@@ -88,6 +96,7 @@ The deltas for `multi-team` and `team-membership` modify requirements that live 
 - [A hung agent makes every command wait] → commands give up after 60 seconds; Ctrl-C on the agent always works, and its lock goes with it.
 - [Agent and fallback diverge] → both run the same functions; only who calls them changes. Integration tests run the main cases both ways.
 - [Socket path too long on Linux] → clear error; shortcut above.
+- [Data folder on a network drive or in a sync app, used by two PCs] → `run` warns for network drives; the README warns against both.
 
 ## Shortcuts
 
