@@ -35,7 +35,7 @@ cargo run --release -- receive <ticket> scene.blend
 - Known limits (marked `shortcut:` in the code): the file is held in RAM on both
   sides; a receiver waits forever if the sender is gone.
 - Tests move a file between two processes on one machine. The `team-net` CI
-  workflow also moves one from a Linux to a Windows machine through the relay and
-  compares the hash on both. Two PCs on the same home network are still tried by hand.
+  workflow also moves one from a Linux to a Windows machine over the internet, with
+  Iroh's public relay, and compares the hash on both. Two PCs on the same home network are still tried by hand.
 
 Behaviour: `openspec/changes/add-potframe-send/specs/file-transfer/spec.md`.

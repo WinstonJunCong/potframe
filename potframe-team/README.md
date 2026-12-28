@@ -58,7 +58,7 @@ potframe/
 
 ## Manual test on two PCs
 
-The `team-net` CI workflow runs steps 1 to 3 and a removal between a Linux and a Windows machine over the internet, through Iroh's public relay. It is not a required check (it depends on that relay). Same-network PCs, Ctrl-C and leaving are still tried by hand here.
+The `team-net` CI workflow runs steps 1 to 3, 7 and 8 between a Linux and a Windows machine over the internet, with Iroh's public relay. It is not a required check (it depends on that relay). The other steps, and two PCs on the same network, are still tried by hand.
 
 1. PC 1: `potframe-team create studio alice`, then `potframe-team run --invite`. Copy the `pf1-...` line it prints.
 2. PC 2: `potframe-team join bob` and paste the code when asked. It should print `Joined team studio` and list both names. PC 1 prints `joined: bob`.

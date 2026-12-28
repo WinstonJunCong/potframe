@@ -44,8 +44,14 @@ async fn send(file: &str) -> Result<(), Box<dyn Error>> {
     // An Endpoint is this PC's network identity: a key pair plus a UDP socket.
     let endpoint = Endpoint::bind(presets::N0).await?;
     // Right after bind our address has no relay yet, so the ticket would only work on this
-    // network. Wait a moment for one; without internet none comes and the ticket stays LAN-only.
-    let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.online()).await;
+    // network. Wait a moment for one (Iroh's first network check alone can take 5 s); without
+    // internet none comes and the ticket stays LAN-only.
+    if tokio::time::timeout(Duration::from_secs(8), endpoint.online())
+        .await
+        .is_err()
+    {
+        eprintln!("No relay reached yet, so this ticket may only work on this network.");
+    }
     // shortcut: the whole file is held in RAM, switch to FsStore before sending real scene files.
     let store = MemStore::new();
     // Hashing the file with BLAKE3 happens here (like potframe-hash). The "tag"

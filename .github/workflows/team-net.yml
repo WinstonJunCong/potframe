@@ -7,13 +7,15 @@ name: team-net
 # checks its hash, then Linux removes Windows and both see it.
 #
 # Not a required check: it depends on Iroh's public relay, so it stays informational until
-# PotFrame has its own relay. A first job checks the relay; if it is down, the test is
-# skipped with a warning, so a red run means a PotFrame problem.
+# PotFrame has its own relay. A first job checks Iroh's relays; if none answers, the test is
+# skipped with a warning, so a red run means a PotFrame problem. Not part of build.yml, so it
+# never holds up a tag or a release.
 #
 # The two jobs hand files to each other while both run (artifacts, polled through the API):
 # Windows' public key, then Linux's invite code encrypted to it plus the file ticket, then
-# Windows' "done checking" signal. Re-run ALL jobs, never just one: a single re-run job
-# would wait for a partner that is not there. The invite code never reaches a log: it goes
+# Windows' "done checking" signal. A job that fails says so with one more artifact, so its
+# partner stops waiting. Re-run ALL jobs, never just one: a single re-run job would wait for
+# a partner that is not there. The invite code never reaches a log: it goes
 # to a file, is masked, and only travels encrypted to a key that exists only in this run.
 #
 # Never switch this to pull_request_target or workflow_run: the programs under test are the
@@ -43,18 +45,18 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Each PC keeps its team files in its own folder for this run.
   POTFRAME_HOME: ${{ github.workspace }}/../pf-home
-  # Windows runners are always elevated; the team agent will refuse that outside tests.
+  # Windows runners are always elevated; the team agent (add-team-agent, task 2.2) refuses
+  # that outside tests. Nothing reads it yet.
   POTFRAME_TEST_ALLOW_ELEVATED: "1"
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   TEAM: ${{ github.workspace }}/target/release/potframe-team
   SEND: ${{ github.workspace }}/target/release/potframe-send
   HASH: ${{ github.workspace }}/target/release/potframe-hash
-  GH_TOKEN: ${{ github.token }}
   # A re-run gets new names, so it never picks up the last attempt's files.
   KEY_ARTIFACT: team-net-pubkey-${{ github.run_attempt }}
   INVITE_ARTIFACT: team-net-invite-${{ github.run_attempt }}
@@ -68,19 +70,24 @@ jobs:
   relay:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
+    permissions: {}
     outputs:
       up: ${{ steps.ping.outputs.up }}
     steps:
       - id: ping
         run: |
-          # /ping is the relay's health check; these are the two relays PotFrame's Iroh starts with.
-          if curl -fsS -m 10 --retry 3 https://use1-1.relay.n0.iroh.link/ping >/dev/null &&
-             curl -fsS -m 10 --retry 3 https://euc1-1.relay.n0.iroh.link/ping >/dev/null; then
-            echo "up=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Iroh's public relay does not answer, so the two-machine test is skipped this time"
-            echo "up=false" >> "$GITHUB_OUTPUT"
-          fi
+          # /ping is the relay's health check. These are Iroh 1.7's four default relays; each
+          # PC uses the nearest that answers, so one answering is enough.
+          up=false
+          for r in use1-1 usw1-1 euc1-1 aps1-1; do
+            if curl -fsS -m 10 --retry 3 --retry-all-errors "https://$r.relay.n0.iroh.link/ping" >/dev/null; then
+              up=true
+            else
+              echo "::warning::Iroh relay $r does not answer"
+            fi
+          done
+          [ "$up" = true ] || echo "::warning::no Iroh relay answers, so the two-machine test is skipped this time"
+          echo "up=$up" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: relay
@@ -90,6 +97,8 @@ jobs:
     permissions:
       contents: read
       actions: read # to fetch the other job's files
+    env:
+      PARTNER: windows
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -98,6 +107,8 @@ jobs:
         run: for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
 
       - name: Wait for the Windows PC
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           source .github/scripts/team-net.sh
           # Windows builds slower and only hands over its key once it is ready to join,
@@ -105,15 +116,17 @@ jobs:
           fetch_artifact "$KEY_ARTIFACT" "$RUNNER_TEMP/key" 35
 
       - name: Create the team, invite, offer a file
+        timeout-minutes: 5 # a background program holding the step open fails here, not at 50
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
           mkdir -p invite
           timeout 30 "$TEAM" create ci-team linux
           # stdout carries the invite code, so it goes to a file and is never printed.
-          "$TEAM" run --invite > run.out 2> run.err &
+          "$TEAM" run --invite < /dev/null > run.out 2> run.err &
           echo $! > run.pid
-          wait_for run.out . 60 "the invite code"
+          # "Running." comes after the code, so the code line is complete by then.
+          wait_for run.err '^Running\. Ctrl-C to stop\.$' 60 "the invite code"
           code=$(head -n 1 run.out)
           echo "::add-mask::$code"
           # Hybrid encryption: a fresh AES key for the code, sealed with Windows' public key.
@@ -123,9 +136,11 @@ jobs:
           rm aes.key
           # A 1 MiB file of random bytes, served until the job ends. Its ticket is not a secret.
           mkdir -p offer && head -c 1048576 /dev/urandom > offer/frame.bin
-          "$SEND" send offer/frame.bin > send.out 2> send.err &
+          "$SEND" send offer/frame.bin < /dev/null > send.out 2> send.err &
           echo $! > send.pid
-          wait_for send.out . 60 "the file ticket"
+          # Wait for a whole line (its newline), not just the start of the ticket.
+          for _ in $(seq 60); do [ "$(wc -l < send.out)" -ge 1 ] && break; sleep 1; done
+          [ "$(wc -l < send.out)" -ge 1 ] || { echo "::error::no file ticket within 60 seconds"; exit 1; }
           head -n 1 send.out > invite/ticket.txt
           timeout 30 "$HASH" offer | grep -o '"hash": "[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}' > invite/hash.txt
           echo "file hash: $(cat invite/hash.txt)"
@@ -139,32 +154,45 @@ jobs:
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
-          wait_for run.out '^joined: win$' 900 "Windows joining"
+          wait_for run.out '^joined: win$' 300 "Windows joining"
           wait_for run.out '^online: win$' 90 "Windows showing as online"
           expect_members linux win
 
       - name: Remove Windows
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
           # Windows says when it has checked the members and fetched the file.
           fetch_artifact "$DONE_ARTIFACT" done 10
+          before=$(count run.out '^offline: win$')
+          # shortcut: remove and run save the same team file with no lock, so a save at the same
+          # instant can lose the removal (a rare red run); the team agent's lock ends this.
           timeout 30 "$TEAM" remove win
           # Windows' run stops when it hears of the removal, so its link here drops.
-          wait_for run.out '^offline: win$' 90 "Windows going offline after the removal"
+          wait_for run.out '^offline: win$' 90 "Windows going offline after the removal" "$before"
           expect_members linux
 
       - name: Keep the logs
-        if: failure()
+        if: failure() || cancelled()
         run: |
-          mkdir -p "$RUNNER_TEMP/logs"
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/failed"
           cd "$RUNNER_TEMP"
-          # Line 1 of run.out is the invite code: leave it out. The key file stays behind too.
+          echo linux > failed/failed.txt
+          # Line 1 of run.out is the invite code: leave it out. Only team.json from the data
+          # folder: the key, and later files like the agent's token, stay behind.
           tail -n +2 run.out > logs/run.out 2>/dev/null || true
           cp run.err send.err logs/ 2>/dev/null || true
-          (cd "$POTFRAME_HOME" && find . -type f ! -name key -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
+          (cd "$POTFRAME_HOME" && find . -type f -name team.json -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: failure()
+        if: failure() || cancelled()
+        with:
+          name: team-net-failed-linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/failed/
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() || cancelled()
         with:
           name: team-net-logs-linux-${{ github.run_attempt }}
           path: ${{ runner.temp }}/logs/
@@ -186,12 +214,16 @@ jobs:
       actions: read # to fetch the other job's files
     env:
       RUSTFLAGS: "-C target-feature=+crt-static" # same as the released .exe
+      PARTNER: linux
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build
-        run: for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
+        run: |
+          for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
+          # Which tools Git Bash picks (Windows has its own timeout.exe and find.exe).
+          type -a timeout find openssl gh; openssl version
       - name: Make this run's key pair
         run: |
           mkdir -p "$RUNNER_TEMP/key"
@@ -206,6 +238,9 @@ jobs:
           retention-days: 1
 
       - name: Join the team
+        timeout-minutes: 20 # 15 waiting for the invite, then a background program could hold the step open
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
@@ -216,7 +251,7 @@ jobs:
           echo "::add-mask::$code"
           # The code goes in on standard input, as a user pastes it.
           printf '%s\n' "$code" | timeout 90 "$TEAM" join win
-          "$TEAM" run > run.out 2> run.err &
+          "$TEAM" run < /dev/null > run.out 2> run.err &
           echo $! > run.pid
           wait_for run.out '^online: linux$' 90 "Linux showing as online"
           expect_members linux win
@@ -245,18 +280,29 @@ jobs:
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
           wait_for run.err 'was removed from team ci-team' 180 "Windows hearing of its removal"
+          # With no team left, run ends by itself.
+          pid=$(cat run.pid)
+          for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then echo "::error::run is still going after the removal"; exit 1; fi
           timeout 30 "$TEAM" teams | tee teams.txt
           grep -q '(removed)' teams.txt || { echo "::error::teams does not show this PC as removed"; exit 1; }
 
       - name: Keep the logs
-        if: failure()
+        if: failure() || cancelled()
         run: |
-          mkdir -p "$RUNNER_TEMP/logs"
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/failed"
           cd "$RUNNER_TEMP"
+          echo windows > failed/failed.txt
           cp run.out run.err logs/ 2>/dev/null || true
-          (cd "$POTFRAME_HOME" && find . -type f ! -name key -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
+          (cd "$POTFRAME_HOME" && find . -type f -name team.json -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: failure()
+        if: failure() || cancelled()
+        with:
+          name: team-net-failed-windows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/failed/
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() || cancelled()
         with:
           name: team-net-logs-windows-${{ github.run_attempt }}
           path: ${{ runner.temp }}/logs/
