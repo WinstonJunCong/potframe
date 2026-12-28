@@ -1,8 +1,10 @@
 //! Run the compiled program like a user would. The success path needs a
 //! Blender stand-in and is covered in lib.rs; here we check argument handling.
 
+#[cfg(unix)] // only the Unix-only test below uses these
 use std::fs;
 use std::process::{Command, Output};
+#[cfg(unix)]
 use tempfile::tempdir;
 
 fn run(args: &[&str], blender: &str) -> Output {
