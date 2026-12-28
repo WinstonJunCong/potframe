@@ -214,9 +214,7 @@ pub fn check_joined(
         return Err("the inviter is not a member of the team it sent".into());
     }
     if !team.is_member(me) {
-        return Err(
-            "the inviter did not add this PC to the team; ask for a new invite code".into(),
-        );
+        return Err("the inviter did not add this PC to the team (their clock may be behind); ask another member for a new invite code".into());
     }
     Ok(())
 }
@@ -456,9 +454,11 @@ pub fn folder_for(root: &Path, name: &str, id: &str) -> Result<PathBuf, String> 
         safe = "team".into();
     }
     let plain = root.join("teams").join(&safe);
-    match load_team(&plain)? {
-        Some(t) if t.id != id => Ok(root.join("teams").join(format!("{safe}-{}", short_id(id)))),
-        _ => Ok(plain),
+    // A folder holding another team, or a damaged file we must not overwrite, is taken.
+    match load_team(&plain) {
+        Ok(Some(t)) if t.id == id => Ok(plain),
+        Ok(None) => Ok(plain),
+        _ => Ok(root.join("teams").join(format!("{safe}-{}", short_id(id)))),
     }
 }
 
@@ -476,19 +476,38 @@ pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
         return Ok(vec![]);
     };
     // Only real folders are teams: Explorer's desktop.ini, macOS's .DS_Store or a stray file is skipped.
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
+    let mut dirs = vec![];
+    for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Links are not followed out of the private folder; say so, as a team may hide behind one.
+        if kind.is_symlink() {
+            eprintln!(
+                "warning: skipping {}: a team folder cannot be a link",
+                entry.path().display()
+            );
+        } else if kind.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
     dirs.sort();
     let mut found = vec![];
     for dir in dirs {
-        // One damaged team must not stop the others. It is reported and left as it is on disk.
-        match load_team(&dir) {
-            Ok(Some(team)) => found.push(Found { dir, team }),
-            Ok(None) => {}
-            Err(e) => eprintln!("warning: skipping this team: {e}"),
+        secure_dir(&dir)?; // a folder that cannot be made private still stops everything
+        let path = dir.join("team.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("team file {}: {e}", path.display())),
+        };
+        // One damaged team file must not stop the others. It is reported and left as it is.
+        match serde_json::from_slice(&bytes) {
+            Ok(team) => found.push(Found { dir, team }),
+            Err(e) => eprintln!(
+                "warning: skipping team file {}, it is damaged: {e}",
+                path.display()
+            ),
         }
     }
     Ok(found)
@@ -648,6 +667,11 @@ mod tests {
         assert_eq!(
             fs::read(teams.join("class/team.json")).unwrap(),
             b"{ not json"
+        );
+        // A new team named like the damaged one goes next to it, never over it.
+        assert_eq!(
+            folder_for(root.path(), "class", "abcdef0123").unwrap(),
+            teams.join("class-abcdef")
         );
     }
 

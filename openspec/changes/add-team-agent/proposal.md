@@ -25,7 +25,7 @@ The research Doc "Deadline vs PotFrame: what to copy" recommends Deadline's Laun
 - Team file saves are forced to disk, so a crash or power cut never leaves an empty file. The agent also notices and merges team file writes by an older potframe-team.
 - No change to the network protocols (`potframe/join/0`, `potframe/hello/0`) or the team file format.
 
-Out of scope: starting the agent at login or as a system service, a `stop` command, a log file and sleep and resume handling (all come with start-at-login), deciding how a service or a limited worker account reaches the agent (an open question in the design), an online mark in `members`, a render loop, owner controls (allow rendering, stop after this frame), a tray icon, structured output for other programs (later answer kinds fit under the protocol range), reading invite codes from standard input (a separate fix), OpenJD.
+Out of scope: starting the agent at login or as a system service, a `stop` command, a log file and sleep and resume handling (all come with start-at-login), deciding how a service or a limited worker account reaches the agent (an open question in the design), an online mark in `members`, a render loop, owner controls (allow rendering, stop after this frame), a tray icon, structured output for other programs (later answer kinds fit under the protocol range), reading invite codes from standard input (done in `fix-team-links`), OpenJD.
 
 ## Capabilities
 

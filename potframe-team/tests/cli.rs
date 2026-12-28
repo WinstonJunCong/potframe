@@ -442,6 +442,14 @@ fn missing_words_name_the_command_and_show_only_its_usage() {
         assert!(err.contains("no longer goes on the command line"), "{err}");
     }
     assert!(!a.path().join("teams").exists());
+    // Two words: a name with a space, or a code without its prefix.
+    let out = cmd(a.path())
+        .args(["join", "Bob", "Smith"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("join takes only your name"), "{err}");
     // No code at all on standard input.
     assert!(join_err(a.path(), "", "bob").contains("no invite code given"));
     // An unknown command lists the commands.
@@ -613,7 +621,13 @@ fn two_pcs_that_disagree_on_membership_show_each_other_offline_and_say_so() {
     run_ok(a.path(), &["remove", "bob"]);
     // Alice's run picks the removal up from the file on its 1 s tick; give it a few.
     std::thread::sleep(Duration::from_secs(3));
-    set_joined(b.path(), "bob", u64::MAX / 2); // bob's copy: he joined again after that removal
+    // Bob's copy: he joined again a minute after that removal (as a clock that runs ahead does).
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 60;
+    set_joined(b.path(), "bob", later);
 
     let mut bob = Running::start(b.path(), &[]);
     bob.wait_for_err("alice does not count this PC as a member of team studio");
@@ -630,13 +644,16 @@ fn two_pcs_that_disagree_on_membership_show_each_other_offline_and_say_so() {
     );
 }
 
-/// A connection that sends nothing, or keeps a refused connection open, is closed by the member
-/// within a set time instead of holding a task there forever.
+/// Connections that send nothing, keep a refused connection open, or never read the answer are
+/// closed by the member within a set time instead of holding a task there forever.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_silent_or_refused_stranger_is_disconnected() {
+async fn silent_refused_and_non_reading_strangers_are_disconnected() {
     use iroh::Endpoint;
-    use iroh::endpoint::presets;
+    use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
     use tokio::time::{Instant, timeout};
+    const HELLO: &[u8] = b"potframe/hello/0";
+    const JOIN: &[u8] = b"potframe/join/0";
+    const NOPE: &[u8] = br#"{"team":"nope","members":[]}"#;
 
     let a = tempfile::tempdir().unwrap();
     run_ok(a.path(), &["create", "studio", "alice"]);
@@ -645,34 +662,65 @@ async fn a_silent_or_refused_stranger_is_disconnected() {
         .unwrap()
         .addr;
     let stranger = Endpoint::builder(presets::N0).bind().await.unwrap();
+    // This one never lets alice send it a single byte of an answer.
+    let no_window = QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(0))
+        .build();
+    let deaf = Endpoint::builder(presets::N0)
+        .transport_config(no_window)
+        .bind()
+        .await
+        .unwrap();
 
     // Refused: says hello for a team alice is not in, reads the refusal, never hangs up.
-    let refused = stranger
-        .connect(addr.clone(), b"potframe/hello/0")
-        .await
-        .unwrap();
-    let (mut send, mut recv) = refused.open_bi().await.unwrap();
-    send.write_all(br#"{"team":"nope","members":[]}"#)
-        .await
-        .unwrap();
-    send.finish().unwrap();
-    let reply = recv.read_to_end(64 * 1024).await.unwrap();
-    assert!(String::from_utf8_lossy(&reply).contains("not a member"));
-    let started = Instant::now();
-    timeout(Duration::from_secs(10), refused.closed())
-        .await
-        .expect("a refused stranger was left connected");
-    assert!(
-        started.elapsed() >= Duration::from_secs(3),
-        "closed before the grace time"
+    let refused = async {
+        let conn = stranger.connect(addr.clone(), HELLO).await.unwrap();
+        let started = Instant::now();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(NOPE).await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&reply).contains("not a member"));
+        timeout(Duration::from_secs(20), conn.closed())
+            .await
+            .expect("a refused stranger was left connected");
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "closed before the grace time"
+        );
+    };
+    // Silent, on both protocols: connects and sends nothing at all.
+    let silent = |alpn: &'static [u8]| {
+        let (stranger, addr) = (&stranger, addr.clone());
+        async move {
+            let conn = stranger.connect(addr, alpn).await.unwrap();
+            timeout(Duration::from_secs(30), conn.closed())
+                .await
+                .expect("a silent stranger was left connected");
+        }
+    };
+    // Sends a request on each protocol and never reads the answer.
+    let not_reading = |alpn: &'static [u8], request: &'static [u8]| {
+        let (deaf, addr) = (&deaf, addr.clone());
+        async move {
+            let conn = deaf.connect(addr, alpn).await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(request).await.unwrap();
+            send.finish().unwrap();
+            timeout(Duration::from_secs(30), conn.closed())
+                .await
+                .expect("a stranger that does not read was left connected");
+        }
+    };
+    tokio::join!(
+        refused,
+        silent(HELLO),
+        silent(JOIN),
+        not_reading(HELLO, NOPE),
+        not_reading(JOIN, br#"{"secret":"x","name":"x"}"#),
     );
-
-    // Silent: connects and sends nothing at all.
-    let silent = stranger.connect(addr, b"potframe/hello/0").await.unwrap();
-    timeout(Duration::from_secs(25), silent.closed())
-        .await
-        .expect("a silent stranger was left connected");
     stranger.close().await;
+    deaf.close().await;
 }
 
 #[test]
@@ -694,7 +742,7 @@ fn a_stray_file_or_a_damaged_team_does_not_stop_the_other_teams() {
         "{stdout}"
     );
     assert!(
-        stderr.contains("skipping this team") && stderr.contains("class"),
+        stderr.contains("damaged") && stderr.contains("class"),
         "{stderr}"
     );
 }

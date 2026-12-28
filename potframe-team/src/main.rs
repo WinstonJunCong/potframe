@@ -10,7 +10,7 @@ use std::process;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, SendStream, VarInt, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use potframe_team::*;
@@ -33,16 +33,19 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 const SYNC: Duration = Duration::from_secs(5);
 // Wait this long before trying again after a connection ends or fails.
 const RETRY: Duration = Duration::from_secs(1);
+// ...but this long after the other PC answered that it does not count us in: that lasts until
+// the member lists agree, which can take days, and needs no redial every second.
+const DISAGREE_RETRY: Duration = Duration::from_secs(30);
 // A dead address can hang instead of failing, so give up quickly and try the latest address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 // A list swap that gets no answer in this time is treated as a dead connection. QUIC keep-alives
 // can keep a connection up while the other side no longer reads, so this is the only way out.
 const SWAP_TIMEOUT: Duration = Duration::from_secs(5);
 // An incoming connection must send its next request within this time, or it is closed.
-// Members swap every SYNC, so a live member never gets close; a stranger cannot hold a slot.
+// Members swap every SYNC (at most ~11 s apart counting travel), so a live member never gets close.
 const REQUEST_GAP: Duration = Duration::from_secs(15);
-// After a last answer (a refusal, or a join reply), how long the other side gets to read it
-// and hang up before we close the connection ourselves.
+// Writing an answer, and after a last answer (a refusal, or a join reply) both waiting for the
+// other side to receive it and then for it to hang up, each get this long.
 const REPLY_GRACE: Duration = Duration::from_secs(5);
 
 // The messages. serde turns these structs into JSON and back.
@@ -147,7 +150,11 @@ async fn dispatch(root: &Path, args: &[&str]) -> Result<(), Boxed> {
             "join <your-name>",
         ),
         ("join", [me]) => join(root, &read_invite_code()?, me).await,
-        ("join", _) => usage("join needs your name", "join <your-name>"),
+        ("join", []) => usage("join needs your name", "join <your-name>"),
+        ("join", _) => usage(
+            "join takes only your name (in quotes if it has spaces); paste the invite code when asked",
+            "join <your-name>",
+        ),
         ("teams", []) => teams(root),
         ("members", []) => members(root, team),
         ("remove", [name]) => remove(root, name, team),
@@ -274,7 +281,8 @@ fn read_invite_code() -> Result<String, Boxed> {
     }
     let mut line = String::new();
     stdin.lock().read_line(&mut line)?;
-    let code = line.trim();
+    // A pasted line may end in \r\n, and Windows tools can put a byte-order mark in front.
+    let code = line.trim().trim_start_matches('\u{feff}').trim();
     if code.is_empty() {
         return Err("no invite code given".into());
     }
@@ -505,17 +513,29 @@ async fn serve(
             serde_json::to_vec(&Err::<(), _>(message)).map_err(AcceptError::from_err)?
         }
     };
-    send.write_all(&reply)
-        .await
-        .map_err(AcceptError::from_err)?;
-    send.finish()?;
-    close_after_reply(&conn).await;
+    let sent = send_reply(&mut send, &reply).await;
+    close_after_reply(&conn, sent.then_some(&send)).await;
     Ok(())
 }
 
-/// Give the other side a moment to read our last answer and hang up, then close anyway,
-/// so a peer that never hangs up cannot keep the connection (and a task here) alive.
-async fn close_after_reply(conn: &Connection) {
+/// Write an answer and finish the stream, within REPLY_GRACE, so a peer that never reads
+/// (its receive window kept at zero) cannot hold us here. True when it went out.
+async fn send_reply(send: &mut SendStream, reply: &[u8]) -> bool {
+    let sent = async {
+        send.write_all(reply).await.ok()?;
+        send.finish().ok()
+    };
+    matches!(tokio::time::timeout(REPLY_GRACE, sent).await, Ok(Some(())))
+}
+
+/// End a connection after our last answer: wait until the other side has received all of it,
+/// give it a moment to hang up by itself, then close anyway. Each wait is capped, so a peer
+/// that never hangs up cannot keep the connection (and a task here) alive; waiting for receipt
+/// first keeps a slow link from losing the answer when we close.
+async fn close_after_reply(conn: &Connection, last: Option<&SendStream>) {
+    if let Some(send) = last {
+        let _ = tokio::time::timeout(REPLY_GRACE, send.stopped()).await;
+    }
     let _ = tokio::time::timeout(REPLY_GRACE, conn.closed()).await;
     conn.close(0u32.into(), b"done");
 }
@@ -550,6 +570,7 @@ impl ProtocolHandler for HelloHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
         let mut announced: Option<String> = None;
+        let mut refusal: Option<SendStream> = None;
         loop {
             // Ends when the connection ends, or when no request arrives in time.
             let next = async {
@@ -575,10 +596,11 @@ impl ProtocolHandler for HelloHandler {
             let reply = answer.unwrap_or_else(|message| {
                 serde_json::to_vec(&Err::<(), _>(message)).expect("a string always serializes")
             });
-            if send.write_all(&reply).await.is_err() || send.finish().is_err() {
+            if !send_reply(&mut send, &reply).await {
                 break;
             }
             if !is_member {
+                refusal = Some(send);
                 break;
             }
             if announced.is_none() {
@@ -590,7 +612,7 @@ impl ProtocolHandler for HelloHandler {
         if let Some(team_id) = announced {
             let _ = self.1.send((team_id, remote, false));
         }
-        close_after_reply(&conn).await;
+        close_after_reply(&conn, refusal.as_ref()).await;
         Ok(())
     }
 }
@@ -620,9 +642,15 @@ async fn run(root: &Path, invite: bool, want: Option<&str>) -> Result<(), Boxed>
     if invite_idx.is_some_and(|i| inactive.contains(&found[i].team.id)) {
         return Err("this PC is no longer in that team, so it cannot invite anyone to it".into());
     }
+    // Our protocols use one stream at a time per connection, each at most MAX_MSG, so the
+    // limits stay small: a stranger opening many streams cannot make this PC buffer much.
     let quic = QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
         .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .max_concurrent_bidi_streams(VarInt::from_u32(2))
+        .stream_receive_window(VarInt::from_u32(2 * MAX_MSG as u32))
+        .receive_window(VarInt::from_u32(4 * MAX_MSG as u32))
         .build();
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(key)
@@ -737,6 +765,7 @@ async fn keep_link(
     // Said once for the life of this link, not on every retry.
     let mut told_disagree = false;
     loop {
+        let mut wait = RETRY;
         // If we were removed there is nobody left to connect to.
         if !state.team.lock().unwrap().is_member(&state.me) {
             return;
@@ -781,6 +810,7 @@ async fn keep_link(
                                     told_disagree = true;
                                     eprintln!("{note}");
                                 }
+                                wait = DISAGREE_RETRY;
                                 break;
                             }
                             // An error, or no answer in time: the connection is not usable.
@@ -803,7 +833,7 @@ async fn keep_link(
                 }
             }
         }
-        tokio::time::sleep(RETRY).await;
+        tokio::time::sleep(wait).await;
     }
 }
 

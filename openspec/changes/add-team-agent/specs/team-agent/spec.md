@@ -15,7 +15,7 @@
 While an agent runs, it SHALL be the only program that writes the team files and the only program with a network endpoint using the PC's key. Commands run while the agent is running SHALL NOT change any file in the data folder, including its permissions, and SHALL NOT open their own network endpoint; they SHALL ask the agent.
 
 #### Scenario: Join while the agent runs
-- **WHEN** the agent is running and the user runs `join <code> bob`
+- **WHEN** the agent is running and the user runs `join bob` and pastes the code
 - **THEN** the agent makes the join with its own endpoint and saves the team, and no second endpoint with the PC's key is started
 
 ### Requirement: One writer inside the agent

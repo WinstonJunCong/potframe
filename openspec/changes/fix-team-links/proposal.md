@@ -13,8 +13,9 @@ A review of what is merged up to v0.3.0 found five gaps in `potframe-team` that 
 ## What Changes
 
 - A list swap that gets no answer within 5 seconds ends the connection. A member is shown online only after a swap answered as to a member; an answer as to a removed PC closes the link, and if this PC still counts itself in, `run` says once that the other PC does not count it as a member.
-- Every incoming connection must send its next request within 15 seconds. After a refusal or a join answer, the other side gets 5 seconds to read it and hang up, then the connection is closed.
-- `teams/` entries that are not folders are skipped. A team whose file cannot be read is reported on standard error and skipped; the other teams work and nothing is changed on disk.
+- Every incoming connection must send its next request within 15 seconds. Writing an answer is capped at 5 seconds. After a refusal or a join answer, the other side gets up to 5 seconds to receive it and 5 more to hang up, then the connection is closed. `run` also caps QUIC streams and buffers, so one stranger cannot make it hold hundreds of MB.
+- While two PCs disagree on membership, that link retries every 30 seconds instead of every second.
+- `teams/` entries that are not folders are skipped (links with a warning). A team whose file is damaged is reported on standard error and skipped; the other teams work, nothing is changed on disk, and a new team never goes into that folder.
 - `join` saves the answer only if it is the team in the code (a hex id), the inviter is a member of it, and this PC is a member of it.
 - `join <your-name>` reads the invite code from standard input (asking for it in a terminal). The old form with the code on the command line is refused with a usage error that says why.
 
@@ -25,9 +26,10 @@ Out of scope here, because `add-team-agent` already rewrites them: printing whil
 ### New Capabilities
 
 ### Modified Capabilities
-- `team-membership`: time limits on links, member-only online status, skipped bad team folders, checked join answers, invite code on standard input.
+- `team-membership`: "Join a team" (code on standard input, checked answer) and "Online status and list sharing" (time limits, member-only online status) change; "A bad team folder does not stop the others" is new.
+- `multi-team`: "Clear errors for missing words" gets the new `join` messages.
 
 ## Impact
 
-- `potframe-team` only. No change to the team file or to the messages between PCs, so 0.3 PCs keep working with 0.4 PCs; a 0.3 PC still has the old reconnect bug on its own side.
+- `potframe-team` only. No change to the team file or to the messages between PCs, so 0.3 PCs keep working with 0.4 PCs. A 0.3 PC that disagrees with a 0.4 PC on membership shows it going online and offline every few seconds instead of stuck online; every PC should be updated (see design.md).
 - **Breaking CLI change:** `join <invite-code> <your-name>` becomes `join <your-name>` with the code pasted when asked (or piped in).
