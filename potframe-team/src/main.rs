@@ -38,6 +38,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const DISAGREE_RETRY: Duration = Duration::from_secs(30);
 // A dead address can hang instead of failing, so give up quickly and try the latest address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long we wait for a relay before handing out our address (invite code, join request).
+const ONLINE_WAIT: Duration = Duration::from_secs(5);
 // A list swap that gets no answer in this time is treated as a dead connection. QUIC keep-alives
 // can keep a connection up while the other side no longer reads, so this is the only way out.
 const SWAP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -339,6 +341,13 @@ async fn leave(root: &Path, want: Option<&str>) -> Result<(), Boxed> {
     Ok(())
 }
 
+/// Right after `bind()` our address has only this network's IPs, no relay yet, so a PC in
+/// another home could not use it. Wait a moment for a relay; without internet none comes,
+/// and the address still works on the same network.
+async fn wait_online(endpoint: &Endpoint) {
+    let _ = tokio::time::timeout(ONLINE_WAIT, endpoint.online()).await;
+}
+
 /// Send one request and wait for one reply, over a new connection to `addr`.
 async fn call<Req: Serialize, Resp: DeserializeOwned>(
     endpoint: &Endpoint,
@@ -383,6 +392,7 @@ async fn join(root: &Path, code: &str, me: &str) -> Result<(), Boxed> {
         .secret_key(key)
         .bind()
         .await?;
+    wait_online(&endpoint).await;
     let request = JoinRequest {
         secret: invite.secret,
         name: me.into(),
@@ -681,6 +691,7 @@ async fn run(root: &Path, invite: bool, want: Option<&str>) -> Result<(), Boxed>
         .spawn();
 
     if invite_idx.is_some() {
+        wait_online(&endpoint).await;
         let secret = random_hex(16);
         let expires = now() + INVITE_SECS;
         *join_state.pending.lock().unwrap() = Some(Pending {
