@@ -19,7 +19,7 @@ On every pull request and every push to `main`, CI SHALL check every dependency 
 - **THEN** the `deny` check fails and names the crate and its licence
 
 ### Requirement: Reports that never block
-CI SHALL check the dependencies against published security advisories on pushes to `main`, by hand and weekly, and SHALL NOT run that check on pull requests. CI SHALL measure test coverage of all four programs on pushes to `main` and by hand, and show it in the run summary with the lcov files as an artifact. Neither report SHALL be part of `build.yml`, so neither can hold up a tag or a release.
+CI SHALL check the dependencies against published security advisories on pushes to `main`, by hand and weekly, and SHALL NOT run that check on pull requests. CI SHALL measure test coverage of all four programs on pushes to `main` and by hand, with a time limit per program, and show it in the run summary with the lcov files as an artifact. Neither report SHALL be part of `build.yml`, so neither can hold up a tag or a release.
 
 #### Scenario: New advisory
 - **WHEN** an advisory is published for a dependency
@@ -27,4 +27,4 @@ CI SHALL check the dependencies against published security advisories on pushes 
 
 #### Scenario: Coverage hiccup
 - **WHEN** a test fails or times out only under coverage
-- **THEN** the run still passes, with a warning naming the program
+- **THEN** the run still passes, with a warning naming the program, and the lcov files of the programs that finished are still uploaded

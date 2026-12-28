@@ -37,7 +37,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: for p in $PROGRAMS; do (cd "$p" && cargo fmt --check); done
+      - run: |
+          status=0
+          for p in $PROGRAMS; do (cd "$p" && cargo fmt --check) || status=1; done
+          exit $status
 
   clippy:
     strategy:
@@ -74,7 +77,7 @@ jobs:
       - run: |
           status=0
           for p in $PROGRAMS; do
-            cargo deny --manifest-path "$p/Cargo.toml" --config deny.toml check licenses bans sources || status=1
+            cargo deny --locked --manifest-path "$p/Cargo.toml" --config deny.toml check licenses bans sources || status=1
           done
           exit $status
 
@@ -91,16 +94,16 @@ jobs:
       - run: |
           status=0
           for p in $PROGRAMS; do
-            cargo deny --manifest-path "$p/Cargo.toml" --config deny.toml check advisories || status=1
+            cargo deny --locked --manifest-path "$p/Cargo.toml" --config deny.toml check advisories || status=1
           done
           exit $status
 
-  # Report only: a table in the run's summary and lcov files to download. Not run on pull
-  # requests, since it runs every test a second time.
+  # Report only: a table in the run's summary and lcov files to download. Only on pushes to
+  # main and by hand, since it builds and runs every test a second time.
   coverage:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 70
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -111,14 +114,16 @@ jobs:
       - run: |
           mkdir -p coverage
           for p in $PROGRAMS; do
-            ( cd "$p"
-              { echo "### $p"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-              cargo llvm-cov --locked --no-fail-fast --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
-              echo '```' >> "$GITHUB_STEP_SUMMARY"
-              cargo llvm-cov report --lcov --output-path "../coverage/$p.lcov"
-            ) || echo "::warning::coverage for $p did not finish"
+            ok=true
+            { echo "### $p"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            # test output goes to stderr, so only the table lands in the summary
+            (cd "$p" && timeout 15m cargo llvm-cov --locked --no-fail-fast --summary-only) | tee -a "$GITHUB_STEP_SUMMARY" || ok=false
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            (cd "$p" && cargo llvm-cov report --lcov --output-path "../coverage/$p.lcov") || ok=false
+            $ok || echo "::warning::coverage for $p did not finish (a test failed or timed out)"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() # keep what finished
         with:
           name: coverage-lcov
           path: coverage/

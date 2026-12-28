@@ -10,7 +10,7 @@
 ## Branches
 
 `type/short-name`, e.g. `feat/potframe-hash`, `fix/symlink-loop`, `docs/contributing`.
-Types: `feat`, `fix`, `docs`, `test`, `refactor`, `chore`.
+Types: `feat`, `fix`, `docs`, `test`, `refactor`, `ci`, `chore`.
 
 ## Commits and PR titles
 
@@ -29,7 +29,7 @@ Same title style as commits. The template asks for: goal, done when, linked Open
 
 - Smallest complete change. No abstractions, options or dependencies nobody asked for.
 - Comment only the *why*. Known limits get `// shortcut: <limit>, <when to upgrade>`.
-- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean. CI checks both, on Windows and Linux.
+- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean. CI runs `fmt` on Linux and `clippy` on Windows and Linux.
 - New dependencies need a licence listed in `deny.toml` (CI runs `cargo deny`). PotFrame is GPL-3.0, so only add a licence to that list if it can ship in a GPL-3.0 binary.
 - The Rust version is pinned in `rust-toolchain.toml`. Moving it is its own change; fix any new clippy warnings in the same PR.
 - New logic comes with a test (`cargo test`).
