@@ -25,7 +25,7 @@ Each folder is a separate small Rust program with its own README.
 
 ## Try it
 
-You need [Rust](https://rustup.rs/) and a C/C++ linker (Build Tools for Visual Studio on Windows, `build-essential` or `base-devel` on Linux). From a program's folder:
+You need [Rust](https://rustup.rs/) and a C/C++ linker (Build Tools for Visual Studio on Windows, `build-essential` or `base-devel` on Linux). The first build downloads the Rust version pinned in `rust-toolchain.toml` (one time). From a program's folder:
 
 ```
 cd potframe-hash

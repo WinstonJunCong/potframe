@@ -1,0 +1,32 @@
+# cargo-deny settings for all four programs (CI runs it in each program's folder).
+# PotFrame is GPL-3.0: every dependency's licence must be one we can ship inside a GPL-3.0 binary.
+
+[licenses]
+allow = [
+    "GPL-3.0-only", # PotFrame itself
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0", # Mozilla's root certificate list in webpki-roots
+]
+confidence-threshold = 0.93
+unused-allowed-license = "allow" # each program uses only some of the list
+
+[bans]
+# Iroh pulls in a few crates twice at different versions; we can't fix that ourselves.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+# Only crates.io. A git or other registry dependency has to be added here on purpose.
+unknown-registry = "deny"
+unknown-git = "deny"

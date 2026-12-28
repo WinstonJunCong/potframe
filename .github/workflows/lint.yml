@@ -1,0 +1,130 @@
+name: lint
+
+# Code style, lint and licence checks for all four programs, plus reports that never block
+# anything: known security advisories in our dependencies, and test coverage.
+# Kept out of build.yml on purpose: auto-tag waits for build.yml and release.yml calls it,
+# and neither should wait for or publish these reports. Actions are pinned to a commit
+# (the version is in the comment). The Rust version comes from rust-toolchain.toml.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 1 * * 1" # Mondays: catches advisories published since the last change
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PROGRAMS: potframe-hash potframe-render potframe-send potframe-team
+  CARGO_DENY: "0.22.3"
+  CARGO_LLVM_COV: "0.9.4"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: |
+          status=0
+          for p in $PROGRAMS; do (cd "$p" && cargo fmt --check) || status=1; done
+          exit $status
+
+  clippy:
+    strategy:
+      fail-fast: false # see both systems' warnings in one run
+      matrix:
+        os: [windows-latest, ubuntu-22.04] # the team code has Windows-only and Linux-only parts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # One target folder for all four, so dependencies they share are checked once.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: |
+          status=0
+          for p in $PROGRAMS; do
+            echo "::group::$p"
+            (cd "$p" && cargo clippy --locked --all-targets -- -D warnings) || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+  # Licences we can ship in a GPL-3.0 binary, no wildcard versions, crates.io only (deny.toml).
+  deny:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-deny --locked --version "=$CARGO_DENY"
+      - run: |
+          status=0
+          for p in $PROGRAMS; do
+            cargo deny --locked --manifest-path "$p/Cargo.toml" --config deny.toml check licenses bans sources || status=1
+          done
+          exit $status
+
+  # Report only. Not run on pull requests: a new advisory would turn unrelated PRs red.
+  advisories:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-deny --locked --version "=$CARGO_DENY"
+      - run: |
+          status=0
+          for p in $PROGRAMS; do
+            cargo deny --locked --manifest-path "$p/Cargo.toml" --config deny.toml check advisories || status=1
+          done
+          exit $status
+
+  # Report only: a table in the run's summary and lcov files to download. Only on pushes to
+  # main and by hand, since it builds and runs every test a second time.
+  coverage:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 70
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup component add llvm-tools-preview # rustup no longer installs on its own for rustup commands
+      - run: cargo install cargo-llvm-cov --locked --version "=$CARGO_LLVM_COV"
+      - run: |
+          mkdir -p coverage
+          for p in $PROGRAMS; do
+            ok=true
+            { echo "### $p"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            # test output goes to stderr, so only the table lands in the summary
+            (cd "$p" && timeout 15m cargo llvm-cov --locked --no-fail-fast --summary-only) | tee -a "$GITHUB_STEP_SUMMARY" || ok=false
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            (cd "$p" && cargo llvm-cov report --lcov --output-path "../coverage/$p.lcov") || ok=false
+            $ok || echo "::warning::coverage for $p did not finish (a test failed or timed out)"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() # keep what finished
+        with:
+          name: coverage-lcov
+          path: coverage/
+          retention-days: 14
