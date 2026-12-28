@@ -1,6 +1,7 @@
 //! potframe-team: create a team, invite PCs with a code, see who is online.
 //!
-//! Behaviour: openspec/changes/add-team-invites/specs/team-membership/spec.md
+//! Behaviour: openspec/changes/add-team-invites/specs/team-membership/spec.md (and the
+//! later changes to team-membership: add-team-removal, add-multi-team, fix-team-links)
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -9,7 +10,7 @@ use std::process;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, SendStream, VarInt, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use potframe_team::*;
@@ -32,8 +33,20 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 const SYNC: Duration = Duration::from_secs(5);
 // Wait this long before trying again after a connection ends or fails.
 const RETRY: Duration = Duration::from_secs(1);
+// ...but this long after the other PC answered that it does not count us in: that lasts until
+// the member lists agree, which can take days, and needs no redial every second.
+const DISAGREE_RETRY: Duration = Duration::from_secs(30);
 // A dead address can hang instead of failing, so give up quickly and try the latest address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// A list swap that gets no answer in this time is treated as a dead connection. QUIC keep-alives
+// can keep a connection up while the other side no longer reads, so this is the only way out.
+const SWAP_TIMEOUT: Duration = Duration::from_secs(5);
+// An incoming connection must send its next request within this time, or it is closed.
+// Members swap every SYNC (at most ~11 s apart counting travel), so a live member never gets close.
+const REQUEST_GAP: Duration = Duration::from_secs(15);
+// Writing an answer, and after a last answer (a refusal, or a join reply) both waiting for the
+// other side to receive it and then for it to hang up, each get this long.
+const REPLY_GRACE: Duration = Duration::from_secs(5);
 
 // The messages. serde turns these structs into JSON and back.
 #[derive(Serialize, Deserialize)]
@@ -76,7 +89,7 @@ fn usage<T>(why: &str, line: &str) -> Result<T, Boxed> {
 }
 
 const ALL_USAGE: &str = "usage: potframe-team create <team-name> <your-name>\n       \
-    potframe-team join <invite-code> <your-name>\n       \
+    potframe-team join <your-name>   (then paste the invite code)\n       \
     potframe-team teams\n       \
     potframe-team members [--team <name>]\n       \
     potframe-team remove <name> [--team <name>]\n       \
@@ -132,10 +145,15 @@ async fn dispatch(root: &Path, args: &[&str]) -> Result<(), Boxed> {
             "create needs a team name and your name",
             "create <team-name> <your-name>",
         ),
-        ("join", [code, me]) => join(root, code, me).await,
+        ("join", [code, ..]) if code.starts_with(CODE_PREFIX) => usage(
+            "the invite code no longer goes on the command line, where other users of this PC can see it; paste it when asked",
+            "join <your-name>",
+        ),
+        ("join", [me]) => join(root, &read_invite_code()?, me).await,
+        ("join", []) => usage("join needs your name", "join <your-name>"),
         ("join", _) => usage(
-            "join needs an invite code and your name",
-            "join <invite-code> <your-name>",
+            "join takes only your name (in quotes if it has spaces); paste the invite code when asked",
+            "join <your-name>",
         ),
         ("teams", []) => teams(root),
         ("members", []) => members(root, team),
@@ -232,7 +250,7 @@ fn removed_notice(team: &Team, me: &EndpointId) -> String {
         "was removed from"
     };
     format!(
-        "This PC {how} team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <code> <your-name>",
+        "This PC {how} team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <your-name>",
         team.name
     )
 }
@@ -251,6 +269,24 @@ fn remove(root: &Path, name: &str, want: Option<&str>) -> Result<(), Boxed> {
         team.name
     );
     Ok(())
+}
+
+/// The invite code comes on standard input, not the command line, where any user of this PC
+/// can read it (`ps`) while `join` runs. In a terminal we ask for it; a pipe works too.
+fn read_invite_code() -> Result<String, Boxed> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("Paste the invite code and press Enter: ");
+    }
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line)?;
+    // A pasted line may end in \r\n, and Windows tools can put a byte-order mark in front.
+    let code = line.trim().trim_start_matches('\u{feff}').trim();
+    if code.is_empty() {
+        return Err("no invite code given".into());
+    }
+    Ok(code.to_string())
 }
 
 /// Leave a team. The removal is written first, so it holds even if nobody can be reached.
@@ -352,7 +388,10 @@ async fn join(root: &Path, code: &str, me: &str) -> Result<(), Boxed> {
         name: me.into(),
         addr: endpoint.addr(),
     };
+    let inviter = invite.addr.id;
     let team: Team = call(&endpoint, invite.addr, JOIN_ALPN, &request).await?;
+    // Nothing is saved unless the answer is the team the code was for, with us in it.
+    check_joined(&team, &invite.team, &inviter, &endpoint.id())?;
     let dir = match old {
         Some(f) => f.dir.clone(),
         None => folder_for(root, &team.name, &team.id)?,
@@ -455,23 +494,50 @@ async fn serve(
     answer: impl FnOnce(EndpointId, &[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<(), AcceptError> {
     let remote = conn.remote_id();
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let bytes = recv
-        .read_to_end(MAX_MSG)
-        .await
-        .map_err(AcceptError::from_err)?;
+    let request = async {
+        let (send, mut recv) = conn.accept_bi().await?;
+        let bytes = recv
+            .read_to_end(MAX_MSG)
+            .await
+            .map_err(AcceptError::from_err)?;
+        Ok::<_, AcceptError>((send, bytes))
+    };
+    let Ok(request) = tokio::time::timeout(REQUEST_GAP, request).await else {
+        conn.close(0u32.into(), b"too slow");
+        return Ok(());
+    };
+    let (mut send, bytes) = request?;
     let reply = match answer(remote, &bytes) {
         Ok(json) => json,
         Err(message) => {
             serde_json::to_vec(&Err::<(), _>(message)).map_err(AcceptError::from_err)?
         }
     };
-    send.write_all(&reply)
-        .await
-        .map_err(AcceptError::from_err)?;
-    send.finish()?;
-    conn.closed().await;
+    let sent = send_reply(&mut send, &reply).await;
+    close_after_reply(&conn, sent.then_some(&send)).await;
     Ok(())
+}
+
+/// Write an answer and finish the stream, within REPLY_GRACE, so a peer that never reads
+/// (its receive window kept at zero) cannot hold us here. True when it went out.
+async fn send_reply(send: &mut SendStream, reply: &[u8]) -> bool {
+    let sent = async {
+        send.write_all(reply).await.ok()?;
+        send.finish().ok()
+    };
+    matches!(tokio::time::timeout(REPLY_GRACE, sent).await, Ok(Some(())))
+}
+
+/// End a connection after our last answer: wait until the other side has received all of it,
+/// give it a moment to hang up by itself, then close anyway. Each wait is capped, so a peer
+/// that never hangs up cannot keep the connection (and a task here) alive; waiting for receipt
+/// first keeps a slow link from losing the answer when we close.
+async fn close_after_reply(conn: &Connection, last: Option<&SendStream>) {
+    if let Some(send) = last {
+        let _ = tokio::time::timeout(REPLY_GRACE, send.stopped()).await;
+    }
+    let _ = tokio::time::timeout(REPLY_GRACE, conn.closed()).await;
+    conn.close(0u32.into(), b"done");
 }
 
 fn ok_json<T: Serialize>(value: T) -> Result<Vec<u8>, String> {
@@ -504,9 +570,15 @@ impl ProtocolHandler for HelloHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
         let mut announced: Option<String> = None;
-        // accept_bi fails when the connection ends, which ends the loop.
-        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-            let Ok(bytes) = recv.read_to_end(MAX_MSG).await else {
+        let mut refusal: Option<SendStream> = None;
+        loop {
+            // Ends when the connection ends, or when no request arrives in time.
+            let next = async {
+                let (send, mut recv) = conn.accept_bi().await.ok()?;
+                let bytes = recv.read_to_end(MAX_MSG).await.ok()?;
+                Some((send, bytes))
+            };
+            let Ok(Some((mut send, bytes))) = tokio::time::timeout(REQUEST_GAP, next).await else {
                 break;
             };
             // An unknown team is refused like a stranger.
@@ -524,11 +596,11 @@ impl ProtocolHandler for HelloHandler {
             let reply = answer.unwrap_or_else(|message| {
                 serde_json::to_vec(&Err::<(), _>(message)).expect("a string always serializes")
             });
-            if send.write_all(&reply).await.is_err() || send.finish().is_err() {
+            if !send_reply(&mut send, &reply).await {
                 break;
             }
             if !is_member {
-                conn.closed().await; // let the stranger read the refusal first
+                refusal = Some(send);
                 break;
             }
             if announced.is_none() {
@@ -540,6 +612,7 @@ impl ProtocolHandler for HelloHandler {
         if let Some(team_id) = announced {
             let _ = self.1.send((team_id, remote, false));
         }
+        close_after_reply(&conn, refusal.as_ref()).await;
         Ok(())
     }
 }
@@ -569,9 +642,15 @@ async fn run(root: &Path, invite: bool, want: Option<&str>) -> Result<(), Boxed>
     if invite_idx.is_some_and(|i| inactive.contains(&found[i].team.id)) {
         return Err("this PC is no longer in that team, so it cannot invite anyone to it".into());
     }
+    // Our protocols use one stream at a time per connection, each at most MAX_MSG, so the
+    // limits stay small: a stranger opening many streams cannot make this PC buffer much.
     let quic = QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
         .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .max_concurrent_bidi_streams(VarInt::from_u32(2))
+        .stream_receive_window(VarInt::from_u32(2 * MAX_MSG as u32))
+        .receive_window(VarInt::from_u32(4 * MAX_MSG as u32))
         .build();
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(key)
@@ -683,7 +762,10 @@ async fn keep_link(
     id: EndpointId,
     events: mpsc::UnboundedSender<Event>,
 ) {
+    // Said once for the life of this link, not on every retry.
+    let mut told_disagree = false;
     loop {
+        let mut wait = RETRY;
         // If we were removed there is nobody left to connect to.
         if !state.team.lock().unwrap().is_member(&state.me) {
             return;
@@ -709,14 +791,30 @@ async fn keep_link(
                     if gone {
                         // Last words: our removals go with this swap, which is how the removed PC hears of it.
                         // The reply is ignored (swap_lists drops lists from non-members).
-                        let _ =
-                            tokio::time::timeout(CONNECT_TIMEOUT, swap_lists(&conn, &state)).await;
+                        let _ = tokio::time::timeout(SWAP_TIMEOUT, swap_lists(&conn, &state)).await;
                         conn.close(0u32.into(), b"removed");
                         break;
                     }
                     if last_swap.is_none_or(|t| t.elapsed() >= SYNC) {
-                        if swap_lists(&conn, &state).await.is_err() {
-                            break;
+                        match tokio::time::timeout(SWAP_TIMEOUT, swap_lists(&conn, &state)).await {
+                            Ok(Ok(true)) => {}
+                            // Answered as a removed PC: no link. If we still count ourselves in,
+                            // the two PCs disagree; say so once instead of showing them online.
+                            Ok(Ok(false)) => {
+                                let note = {
+                                    let team = state.team.lock().unwrap();
+                                    (team.is_member(&state.me) && !told_disagree)
+                                        .then(|| disagree_notice(&team, &id))
+                                };
+                                if let Some(note) = note {
+                                    told_disagree = true;
+                                    eprintln!("{note}");
+                                }
+                                wait = DISAGREE_RETRY;
+                                break;
+                            }
+                            // An error, or no answer in time: the connection is not usable.
+                            _ => break,
                         }
                         last_swap = Some(Instant::now());
                         if !announced {
@@ -729,17 +827,28 @@ async fn keep_link(
                         _ = tokio::time::sleep(RETRY) => {}
                     }
                 }
+                conn.close(0u32.into(), b"bye");
                 if announced {
                     let _ = events.send((state.team_id.clone(), id, false));
                 }
             }
         }
-        tokio::time::sleep(RETRY).await;
+        tokio::time::sleep(wait).await;
     }
 }
 
-/// Send what we know, merge what they know.
-async fn swap_lists(conn: &Connection, state: &State) -> Result<(), Boxed> {
+fn disagree_notice(team: &Team, other: &EndpointId) -> String {
+    let name = team.name_of(other);
+    format!(
+        "{name} does not count this PC as a member of team {}, so this link stays down. \
+         If `potframe-team members` on {name} shows this PC as removed, a fresh invite code from any member brings it back.",
+        team.name
+    )
+}
+
+/// Send what we know, merge what they know. Ok(false) means they answered as to a removed
+/// PC: a member always gets the full list (itself in it), a removed PC only the removals.
+async fn swap_lists(conn: &Connection, state: &State) -> Result<bool, Boxed> {
     let hello = {
         let team = state.team.lock().unwrap();
         Hello {
@@ -749,10 +858,11 @@ async fn swap_lists(conn: &Connection, state: &State) -> Result<(), Boxed> {
         }
     };
     let theirs: Lists = exchange(conn, &hello).await?;
+    let as_member = !theirs.members.is_empty();
     let mut team = state.team.lock().unwrap();
     // Only a current member of our team may tell us anything, including that we were removed.
     if !team.is_member(&conn.remote_id()) {
-        return Ok(());
+        return Ok(as_member);
     }
     let changed =
         team.merge_removed(&theirs.removed) | team.merge(&conn.remote_id(), &theirs.members);
@@ -760,5 +870,5 @@ async fn swap_lists(conn: &Connection, state: &State) -> Result<(), Boxed> {
         println!("learned: {} members now", team.members.len());
         save_merged(&state.dir, &mut team)?;
     }
-    Ok(())
+    Ok(as_member)
 }

@@ -12,7 +12,7 @@ use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 pub const INVITE_SECS: u64 = 15 * 60;
-const CODE_PREFIX: &str = "pf1-";
+pub const CODE_PREFIX: &str = "pf1-";
 
 /// One PC in the team: a name you chose, and how to reach it. The address holds
 /// the PC's public key (its identity) and its last known network addresses.
@@ -192,6 +192,31 @@ impl Team {
         }
         changed
     }
+}
+
+/// Check the team an inviter sent back to a joining PC before anything is saved: it must be the
+/// team the code was for, the inviter must be in it, and so must this PC.
+pub fn check_joined(
+    team: &Team,
+    invited_to: &str,
+    inviter: &EndpointId,
+    me: &EndpointId,
+) -> Result<(), String> {
+    if team.id != invited_to
+        || team.id.is_empty()
+        || !team.id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(
+            "the inviter answered with a different team than the invite code is for".into(),
+        );
+    }
+    if !team.is_member(inviter) {
+        return Err("the inviter is not a member of the team it sent".into());
+    }
+    if !team.is_member(me) {
+        return Err("the inviter did not add this PC to the team (their clock may be behind); ask another member for a new invite code".into());
+    }
+    Ok(())
 }
 
 /// What an invite code carries. No member list and no private key.
@@ -429,14 +454,18 @@ pub fn folder_for(root: &Path, name: &str, id: &str) -> Result<PathBuf, String> 
         safe = "team".into();
     }
     let plain = root.join("teams").join(&safe);
-    match load_team(&plain)? {
-        Some(t) if t.id != id => Ok(root.join("teams").join(format!("{safe}-{}", short_id(id)))),
-        _ => Ok(plain),
+    // A folder holding another team, or a damaged file we must not overwrite, is taken.
+    match load_team(&plain) {
+        Ok(Some(t)) if t.id == id => Ok(plain),
+        Ok(None) => Ok(plain),
+        _ => Ok(root.join("teams").join(format!("{safe}-{}", short_id(id)))),
     }
 }
 
+/// The first 6 characters of a team id. Counts characters, not bytes, so an id from an edited
+/// file or the network that is not plain hex cannot make this panic.
 pub fn short_id(id: &str) -> &str {
-    &id[..id.len().min(6)]
+    id.char_indices().nth(6).map_or(id, |(end, _)| &id[..end])
 }
 
 /// Every team on this PC, by folder name. Old single-team data is moved first.
@@ -446,12 +475,39 @@ pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
     let Ok(entries) = fs::read_dir(&teams) else {
         return Ok(vec![]);
     };
-    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    // Only real folders are teams: Explorer's desktop.ini, macOS's .DS_Store or a stray file is skipped.
+    let mut dirs = vec![];
+    for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Links are not followed out of the private folder; say so, as a team may hide behind one.
+        if kind.is_symlink() {
+            eprintln!(
+                "warning: skipping {}: a team folder cannot be a link",
+                entry.path().display()
+            );
+        } else if kind.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
     dirs.sort();
     let mut found = vec![];
     for dir in dirs {
-        if let Some(team) = load_team(&dir)? {
-            found.push(Found { dir, team });
+        secure_dir(&dir)?; // a folder that cannot be made private still stops everything
+        let path = dir.join("team.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("team file {}: {e}", path.display())),
+        };
+        // One damaged team file must not stop the others. It is reported and left as it is.
+        match serde_json::from_slice(&bytes) {
+            Ok(team) => found.push(Found { dir, team }),
+            Err(e) => eprintln!(
+                "warning: skipping team file {}, it is damaged: {e}",
+                path.display()
+            ),
         }
     }
     Ok(found)
@@ -538,6 +594,85 @@ mod tests {
             secret: "s3cret".into(),
             expires,
         })
+    }
+
+    #[test]
+    fn short_id_counts_characters_not_bytes() {
+        assert_eq!(short_id("0123456789abcdef"), "012345");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id(""), "");
+        assert_eq!(short_id("ééééééé"), "éééééé"); // 2-byte characters: no panic
+    }
+
+    #[test]
+    fn a_join_answer_is_only_kept_for_the_right_team_with_both_pcs_in_it() {
+        let (alice, bob) = (id(), id());
+        let mut team = Team::new("studio", "alice", alice);
+        team.add_joined("bob".into(), EndpointAddr::new(bob), 100);
+        let tid = team.id.clone();
+        assert_eq!(check_joined(&team, &tid, &alice, &bob), Ok(()));
+        // Another team than the code was for.
+        assert!(
+            check_joined(&team, "0123ab", &alice, &bob)
+                .unwrap_err()
+                .contains("different team")
+        );
+        // Not a hex id, even if code and answer agree.
+        let mut odd = team.clone();
+        odd.id = "é".repeat(8);
+        let oid = odd.id.clone();
+        assert!(
+            check_joined(&odd, &oid, &alice, &bob)
+                .unwrap_err()
+                .contains("different team")
+        );
+        // The inviter is not in the team it sent.
+        assert!(
+            check_joined(&team, &tid, &id(), &bob)
+                .unwrap_err()
+                .contains("inviter is not")
+        );
+        // We are not in it: never added, or a removal that is not older than the join (a tie).
+        assert!(
+            check_joined(&team, &tid, &alice, &id())
+                .unwrap_err()
+                .contains("did not add")
+        );
+        team.remove("bob", &alice, 100).unwrap();
+        assert!(
+            check_joined(&team, &tid, &alice, &bob)
+                .unwrap_err()
+                .contains("did not add")
+        );
+    }
+
+    #[test]
+    fn stray_files_and_a_damaged_team_do_not_hide_the_other_teams() {
+        let root = tempdir().unwrap();
+        let me = id();
+        for name in ["class", "studio"] {
+            let team = Team::new(name, "alice", me);
+            save_team(&folder_for(root.path(), name, &team.id).unwrap(), &team).unwrap();
+        }
+        let teams = root.path().join("teams");
+        fs::write(teams.join(".DS_Store"), b"x").unwrap();
+        fs::write(teams.join("desktop.ini"), b"x").unwrap();
+        fs::create_dir(teams.join("empty")).unwrap();
+        assert_eq!(list_teams(root.path()).unwrap().len(), 2);
+        // A broken team file: that team is skipped and left as it is, the other still loads.
+        fs::write(teams.join("class/team.json"), b"{ not json").unwrap();
+        let found = list_teams(root.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].team.name, "studio");
+        assert_eq!(
+            fs::read(teams.join("class/team.json")).unwrap(),
+            b"{ not json"
+        );
+        // A new team named like the damaged one goes next to it, never over it.
+        assert_eq!(
+            folder_for(root.path(), "class", "abcdef0123").unwrap(),
+            teams.join("class-abcdef")
+        );
     }
 
     #[test]
