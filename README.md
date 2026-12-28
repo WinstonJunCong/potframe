@@ -34,7 +34,7 @@ cargo run --release -- path/to/folder
 
 Prebuilt `potframe-send` and `potframe-team` programs for Windows and Linux are published on the Releases page when a version is tagged. Every pull request also builds them: open the pull request's checks, then the `build` run, and download the files under Artifacts. You can start the same build by hand from the Actions tab (`build`, Run workflow, pick a branch). `potframe-render` also needs Blender installed.
 
-**Making a release:** raise the version in all four `potframe-*/Cargo.toml` files (and their `Cargo.lock` entries) in a pull request. When it is merged to `main`, the `auto-tag` workflow creates the `v<version>` tag, and the `release` workflow builds and publishes the four files. If the version is not raised, nothing is tagged. The four programs must share one version.
+**Making a release:** raise the version in all four `potframe-*/Cargo.toml` files (and their `Cargo.lock` entries) in a pull request. When it is merged to `main` and the `build` run on `main` passes on that commit, the `auto-tag` workflow creates the `v<version>` tag there, and the `release` workflow builds and publishes the four files. If that build fails, fix `main`: the next commit whose build passes gets the tag. If the version is not raised, nothing is tagged. The four programs must share one version.
 
 ## How development works
 

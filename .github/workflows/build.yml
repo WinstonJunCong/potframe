@@ -1,9 +1,10 @@
-name: build
+name: build # auto-tag.yml starts on this name: rename both together
 
-# Builds and tests both programs for Windows and Linux and keeps them as
-# downloadable artifacts. Runs on pull requests, on pushes to main, by hand
+# Builds and tests potframe-send and potframe-team for Windows and Linux and keeps them as
+# downloadable artifacts, and runs the tests of potframe-hash and potframe-render on both. Runs on pull requests, on pushes to main, by hand
 # (Actions tab, "Run workflow", pick a branch), and when release.yml calls it.
-# It never publishes anything.
+# It never publishes anything. Actions are pinned to a commit (the version is in the comment),
+# so a moved tag cannot change what runs.
 on:
   pull_request:
   push:
@@ -38,7 +39,9 @@ jobs:
         shell: bash
         working-directory: ${{ matrix.program }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # --locked: use exactly the dependency versions in Cargo.lock.
       - run: cargo test --release --locked
       - run: cargo build --release --locked
@@ -50,7 +53,25 @@ jobs:
             # tar keeps the executable permission, which a plain upload would lose
             tar -C target/release -czf "../$FILE" "${{ matrix.program }}"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.FILE }}
           path: ${{ env.FILE }}
+
+  # potframe-hash and potframe-render are not released yet, so they are only tested here.
+  test:
+    strategy:
+      fail-fast: false # each program reports its own result
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+        program: [potframe-hash, potframe-render]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.program }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
