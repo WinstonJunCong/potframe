@@ -53,6 +53,26 @@ jobs:
             # tar keeps the executable permission, which a plain upload would lose
             tar -C target/release -czf "../$FILE" "${{ matrix.program }}"
           fi
+      # The README says the files run without installing anything. Check it on what we ship.
+      - name: Starts on a clean Linux
+        if: runner.os == 'Linux'
+        run: |
+          # A bare ubuntu:22.04 has only the base system libraries. No arguments = usage, exit 2.
+          code=0
+          docker run --rm -v "$PWD/target/release:/w:ro" ubuntu:22.04 "/w/${{ matrix.program }}" || code=$?
+          if [ "$code" != 2 ]; then echo "::error::expected exit code 2 (usage), got $code"; exit 1; fi
+          glibc=$(objdump -T "target/release/${{ matrix.program }}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "${{ matrix.program }} needs $glibc or newer" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin /dependents "target\release\${{ matrix.program }}.exe" | Out-String
+          $deps
+          if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "the .exe needs the Visual C++ runtime" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.FILE }}

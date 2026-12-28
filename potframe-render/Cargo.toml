@@ -2,6 +2,7 @@
 name = "potframe-render"
 version = "0.3.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
 tokio = { version = "1.54.2", features = ["rt", "macros", "process", "io-util", "time"] }

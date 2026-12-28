@@ -1,0 +1,8 @@
+# One Rust version for every build, test, lint and release, on every PC and in CI.
+# rustup reads this from any of the four program folders. Moving to a newer Rust is a
+# deliberate change of this line: do it when a dependency needs it, or about every quarter,
+# and fix whatever new clippy warnings come with it in the same PR.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
