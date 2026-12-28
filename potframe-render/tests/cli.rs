@@ -39,6 +39,8 @@ fn missing_blend_file_is_named_and_blender_not_started() {
     assert!(stderr(&out).contains("/no/such.blend not found"));
 }
 
+// shortcut: /bin/false has no Windows twin here; add a Windows Blender stand-in with the real render work.
+#[cfg(unix)]
 #[test]
 fn failing_blender_gives_a_non_zero_exit_and_no_stdout() {
     let dir = tempdir().unwrap();
