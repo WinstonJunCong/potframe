@@ -17,13 +17,15 @@ The research Doc "Deadline vs PotFrame: what to copy" recommends Deadline's Laun
 - Changes take effect at once: a joined or created team is served straight away, a removal is pushed to online members straight away, and `run --invite` gets a code from the running agent instead of needing a second `run`.
 - With no agent running, every command works as it does today, under a lock so it can never write at the same time as an agent.
 - A lock file proves an agent is alive, so there is never more than one per data folder.
-- The agent shuts down cleanly on Ctrl-C, on closing the window, and on logoff or shutdown.
-- PotFrame's own data folder must stay on the PC's own disk: `run` warns when it is on a network drive, and the README warns against sync apps. Project files on a shared drive are not affected.
-- On Windows the data folder moves once from `%APPDATA%` (copied between PCs on roaming profiles) to `%LOCALAPPDATA%`.
-- Team file saves are forced to disk, so a crash or power cut never leaves an empty file.
+- The agent shuts down cleanly on Ctrl-C and on stop signals; closing the window, logoff and shutdown on Windows are best effort, and a crash always frees the lock.
+- Inside the agent one writer applies every change, from commands and from teammates, and never waits on the network. A failed save changes nothing.
+- Commands and agent prove themselves to each other with a token kept in the private folder; on Windows the folder and pipe are locked to the account's security id, and `run` refuses to start elevated.
+- PotFrame's own data folder must stay on the PC's own disk: `run`, `create` and `join` warn when it is on a network drive or, under WSL, on the Windows disk, and the README warns against sync apps. Project files on a shared drive are not affected.
+- On Windows the data folder moves once, crash-safe, from `%APPDATA%` (copied between PCs on roaming profiles) to `%LOCALAPPDATA%`, without taking over a key another PC already moved.
+- Team file saves are forced to disk, so a crash or power cut never leaves an empty file. The agent also notices and merges team file writes by an older potframe-team.
 - No change to the network protocols (`potframe/join/0`, `potframe/hello/0`) or the team file format.
 
-Out of scope: starting the agent at login or as a system service, a `stop` command and a log file (both come with start-at-login), deciding how a service or a limited worker account reaches the agent (an open question in the design), an online mark in `members`, a render loop, owner controls (allow rendering, stop after this frame), a tray icon, structured output for other programs, OpenJD.
+Out of scope: starting the agent at login or as a system service, a `stop` command, a log file and sleep and resume handling (all come with start-at-login), deciding how a service or a limited worker account reaches the agent (an open question in the design), an online mark in `members`, a render loop, owner controls (allow rendering, stop after this frame), a tray icon, structured output for other programs (later answer kinds fit under the protocol range), reading invite codes from standard input (a separate fix), OpenJD.
 
 ## Capabilities
 
@@ -38,8 +40,10 @@ Out of scope: starting the agent at login or as a system service, a `stop` comma
 ## Impact
 
 - `potframe-team`: new local channel and request handling in `run`, client paths in the other commands, a lock file. The polling in `reload_removals` goes away.
-- No new crate on Linux: tokio's `net` feature has the socket and the named pipe. On Windows, `windows-sys` (already in the build through tokio and Iroh) becomes a direct dependency for the pipe's access list and its server process check.
-- Users should stop `run` before updating to this version; the README says so.
-- New files in the data folder: `agent.lock`, which stays once made, and `agent.json` and on Linux `agent.sock` while the agent runs.
+- No new crate on Linux: tokio's `net` feature has the socket and the named pipe. On Windows, `windows-sys` (already in the build through tokio and Iroh) becomes a direct dependency for the access lists, the account's security id, the known-folder lookup and the drive check. `lock_down` on Windows switches from `icacls` to the same calls.
+- Users should stop `run` before updating to this version and update every copy; the README says so.
+- `rust-version = "1.89"` in each `Cargo.toml` (for `File::try_lock`).
+- New files in the data folder: `agent.lock`, which stays once made, and `agent.json` and on Linux `agent.sock` while the agent runs. On Windows, `moved.txt` in the old folder after the move.
+- A task fixes `add-multi-team`'s spec delta before archiving (it changes a `team-membership` requirement from the wrong file, under an old name).
 - Windows users' data folder moves to `%LOCALAPPDATA%\potframe` by itself on first start.
 - Spec only in this pull request; code follows in one separate pull request.
