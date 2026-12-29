@@ -418,6 +418,12 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
 /// `path`, and on Linux force the folder to disk too. Each save has its own temporary name, so
 /// two programs saving at once (an older potframe-team uses `team.json.tmp`) never mix.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_meta(path, bytes).map(drop)
+}
+
+/// `write_atomic`, giving back the new file's metadata as it was written (a rename keeps it),
+/// so nothing another program writes right after the rename is taken for ours.
+fn write_atomic_meta(path: &Path, bytes: &[u8]) -> std::io::Result<fs::Metadata> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -426,11 +432,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = create_private(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        let meta = f.metadata()?;
         drop(f);
         rename_over(&tmp, path)?;
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(meta)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -533,16 +540,34 @@ pub fn merge_saved(team: &mut Team, saved: &Team) -> bool {
 
 /// Save a team (making its folder, private, when it is new).
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
+    save_team_stamped(dir, team).map(drop)
+}
+
+/// `save_team`, giving back the saved file's stamp (see `file_stamp`).
+pub fn save_team_stamped(dir: &Path, team: &Team) -> Result<Option<(SystemTime, u64)>, String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
     folder::make_private_dir(dir).map_err(err)?;
     let json = serde_json::to_vec_pretty(team).expect("a team always serializes");
-    write_atomic(&dir.join("team.json"), &json).map_err(err)
+    let m = write_atomic_meta(&dir.join("team.json"), &json).map_err(err)?;
+    Ok(m.modified().ok().map(|t| (t, m.len())))
 }
 
 /// The modified time and size of a team file, to notice a write by another program.
 pub fn file_stamp(dir: &Path) -> Option<(SystemTime, u64)> {
     let m = fs::metadata(dir.join("team.json")).ok()?;
     Some((m.modified().ok()?, m.len()))
+}
+
+/// A setting that exists only for tests (`POTFRAME_WAIT_SECS`, `POTFRAME_SYNC_SECS`,
+/// `POTFRAME_TEST_HOLD_WRITER`, `POTFRAME_TEST_ALLOW_ELEVATED`). Read only in debug builds or
+/// with the `test-hooks` feature: a release build ignores them, so nothing can turn off the
+/// administrator check or stall the agent by putting them in the user's environment.
+pub fn test_setting(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) || cfg!(feature = "test-hooks") {
+        std::env::var(name).ok()
+    } else {
+        None
+    }
 }
 
 /// Something other than the agent's own window should not stop it: write a warning to

@@ -107,7 +107,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build
-        run: for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
+        run: for p in potframe-team potframe-send potframe-hash; do f=; [ "$p" = potframe-team ] && f="--features test-hooks"; (cd "$p" && cargo build --release --locked $f); done
 
       - name: Wait for the Windows PC
         env:
@@ -169,8 +169,10 @@ jobs:
           cd "$RUNNER_TEMP"
           # Windows says when it has checked the members and fetched the file; then it leaves.
           fetch_artifact "$DONE_ARTIFACT" done 10
-          wait_for run.out '^offline: win$' 120 "Windows going offline after it left"
-          wait_members '(left)' 60
+          wait_members '(left)' 120
+          wait_last run.out win offline 60 "Windows going offline after it left"
+          # Lines from before the rejoin can't count for it.
+          count run.out '^online: win$' > online.before
           # run --invite asks the agent that is already running: no second run, no restart.
           mkdir -p reinvite
           timeout 60 "$TEAM" run --invite < /dev/null > reinvite.out 2> reinvite.err
@@ -191,7 +193,7 @@ jobs:
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
           wait_for run.out '^joined: win$' 300 "Windows joining again" 1
-          wait_for run.out '^online: win$' 90 "Windows showing as online again" 1
+          wait_for run.out '^online: win$' 90 "Windows showing as online again" "$(cat online.before)"
           expect_members linux win
 
       - name: Remove Windows
@@ -255,7 +257,7 @@ jobs:
           persist-credentials: false
       - name: Build
         run: |
-          for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
+          for p in potframe-team potframe-send potframe-hash; do f=; [ "$p" = potframe-team ] && f="--features test-hooks"; (cd "$p" && cargo build --release --locked $f); done
           # Which tools Git Bash picks (Windows has its own timeout.exe and find.exe).
           type -a timeout find openssl gh; openssl version
       - name: Make this run's key pair
@@ -329,9 +331,9 @@ jobs:
           rm aes.key
           echo "::add-mask::$code"
           printf '%s\n' "$code" | timeout 90 "$TEAM" join win
-          "$TEAM" run < /dev/null > run.out 2> run.err &
+          "$TEAM" run < /dev/null > run2.out 2> run2.err &
           echo $! > run.pid
-          wait_for run.out '^online: linux$' 90 "Linux showing as online again"
+          wait_for run2.out '^online: linux$' 90 "Linux showing as online again"
           expect_members linux win
           mkdir -p back && echo ok > back/back.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -344,7 +346,7 @@ jobs:
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
-          wait_for run.err 'was removed from team ci-team' 180 "Windows hearing of its removal"
+          wait_for run2.err 'was removed from team ci-team' 180 "Windows hearing of its removal"
           # With no team left, run ends by itself.
           pid=$(cat run.pid)
           for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
@@ -358,7 +360,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/failed"
           cd "$RUNNER_TEMP"
           echo windows > failed/failed.txt
-          cp run.out run.err logs/ 2>/dev/null || true
+          cp run.out run.err run2.out run2.err leave.txt logs/ 2>/dev/null || true
           (cd "$POTFRAME_HOME" && find . -type f -name team.json -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()

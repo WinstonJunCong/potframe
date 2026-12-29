@@ -250,7 +250,8 @@ impl Writer {
             Change::Tick => {
                 for f in self.agent.snapshot() {
                     let mut team = f.team.clone();
-                    if self.take_outside_write(&f.dir, &mut team)
+                    // A file that cannot be read yet is looked at again on the next tick.
+                    if matches!(self.take_outside_write(&f.dir, &mut team), Ok(true))
                         && let Err(e) = self.commit(&f.dir, team)
                     {
                         warn(&format!("warning: {e}"));
@@ -367,6 +368,9 @@ impl Writer {
             // What this PC knew of the team before it left or was removed still counts.
             Some(f) => {
                 team.merge_removed(&f.team.removed);
+                if !team.is_member(&self.agent.me) {
+                    return Err("this PC left or was removed from this team later than the inviter added it back (their clock may be behind); ask another member for a new invite code".into());
+                }
                 f.dir.clone()
             }
             None => folder_for(&self.agent.root, &team.name, &team.id)?,
@@ -386,10 +390,12 @@ impl Writer {
             .find(|f| f.team.id == team_id && f.team.is_member(&self.agent.me))
             .ok_or("not a member of this team")?;
         let mut team = f.team.clone();
-        // Not a member yet, or removed earlier: a valid invite makes it one (again).
-        if !team.is_member(&remote) {
-            team.add_joined(req.name.clone(), req.addr, now());
-            team = self.commit(&f.dir, team)?;
+        // A valid invite always makes it a member as of now, even one this PC still counts in:
+        // the joiner may have left or been removed since, and a fresh join time beats that.
+        let new = !team.is_member(&remote);
+        team.add_joined(req.name.clone(), req.addr, now());
+        team = self.commit(&f.dir, team)?;
+        if new {
             say!(std::io::stdout(), "joined: {}", req.name);
         }
         // Used up only now: a failed save leaves the code working.
@@ -491,9 +497,9 @@ impl Writer {
             return Err("this PC is stopping; nothing was saved".into());
         }
         let me = self.agent.me;
-        self.take_outside_write(dir, &mut team);
-        save_team(dir, &team)?;
-        self.stamps.insert(team.id.clone(), file_stamp(dir));
+        self.take_outside_write(dir, &mut team)?;
+        let stamp = save_team_stamped(dir, &team)?;
+        self.stamps.insert(team.id.clone(), stamp);
         let was_in = {
             let mut teams = self.agent.teams.write().unwrap();
             let found = Found {
@@ -519,17 +525,19 @@ impl Writer {
 
     /// Merge a team file that another program changed since our last save into `team`.
     /// True if `team` changed; its new stamp is then recorded by `commit` once the merge is
-    /// saved, so a read or save that fails is tried again on the next tick and nothing is lost.
-    fn take_outside_write(&mut self, dir: &Path, team: &mut Team) -> bool {
+    /// saved. A file that cannot be read (an older program halfway through writing it) is an
+    /// error, so the change is tried again rather than saved over it.
+    fn take_outside_write(&mut self, dir: &Path, team: &mut Team) -> Result<bool, String> {
         let now = file_stamp(dir);
         // A new team has no stamp yet, and no file anyone else could have written.
         match self.stamps.get(&team.id) {
-            None => return false,
-            Some(ours) if *ours == now => return false,
+            None => return Ok(false),
+            Some(ours) if *ours == now => return Ok(false),
             Some(_) => {}
         }
-        let Ok(Some(saved)) = load_team(dir) else {
-            return false;
+        let saved = match load_team(dir)? {
+            Some(saved) => saved,
+            None => return Ok(false),
         };
         let changed = merge_saved(team, &saved);
         if changed {
@@ -540,7 +548,7 @@ impl Writer {
         } else {
             self.stamps.insert(team.id.clone(), now);
         }
-        changed
+        Ok(changed)
     }
 
     fn stop_if_no_team(&mut self) {
@@ -728,7 +736,13 @@ where
         // Once the join is sent it finishes even if the command goes away: the inviter
         // already counts this PC in.
         Cmd::Join { me, code } => {
+            // Counted first, then the stop checked: the agent never stops between the two.
             agent.in_flight.fetch_add(1, Ordering::SeqCst);
+            if agent.stopping.load(Ordering::SeqCst) {
+                agent.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let _ = send_all(&mut w, &[Answer::Stopping]).await;
+                return;
+            }
             tokio::spawn(join(agent, me, code, out, err, done));
             false
         }
@@ -828,10 +842,15 @@ async fn join(
     done: oneshot::Sender<Reply>,
 ) {
     let asked = async {
-        let invite = Invite::decode(&code)?;
-        commands::join_check(&agent.snapshot(), &invite, &agent.me)?;
+        let invite = Invite::decode(&code).map_err(Some)?;
+        commands::join_check(&agent.snapshot(), &invite, &agent.me).map_err(Some)?;
         if let Some(note) = net::wait_online(&agent.endpoint).await {
             say!(err, "{note}");
+        }
+        // Nothing sent yet: a stop now hands the join back to the command, which does it on
+        // the files. Once sent, the inviter counts this PC in, so it is saved before the stop.
+        if agent.stopping.load(Ordering::SeqCst) {
+            return Err(None);
         }
         let request = JoinRequest {
             secret: invite.secret,
@@ -840,10 +859,10 @@ async fn join(
         };
         let team: Team = net::ask_to_join(&agent.endpoint, invite.addr.clone(), &request)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Some(e.to_string()))?;
         // Nothing is saved unless the answer is the team the code was for, with us in it.
-        check_joined(&team, &invite.team, &invite.addr.id, &agent.me)?;
-        Ok::<_, String>(team)
+        check_joined(&team, &invite.team, &invite.addr.id, &agent.me).map_err(Some)?;
+        Ok::<_, Option<String>>(team)
     }
     .await;
     match asked {
@@ -856,7 +875,12 @@ async fn join(
                 done,
             });
         }
-        Err(e) => {
+        Err(None) => {
+            finish(out, err, done, Reply::Stopping);
+            agent.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let _ = agent.writer.send(Change::CheckStop);
+        }
+        Err(Some(e)) => {
             say!(err, "error: {e}");
             finish(out, err, done, Reply::Exit(1));
             agent.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1289,8 +1313,7 @@ pub async fn run(root: &Path, lock: Lock, invite: Option<Option<String>>) -> Res
         None => None,
     };
     let (stop, mut stopped) = watch::channel(false);
-    let hold = std::env::var("POTFRAME_TEST_HOLD_WRITER")
-        .ok()
+    let hold = test_setting("POTFRAME_TEST_HOLD_WRITER")
         .and_then(|s| s.parse::<f64>().ok())
         .map(Duration::from_secs_f64);
     tokio::spawn(
@@ -1391,8 +1414,19 @@ pub async fn run(root: &Path, lock: Lock, invite: Option<Option<String>>) -> Res
     // last change, close every link so teammates see this PC go offline at once, then clean up.
     // The lock goes last (and with the process at worst).
     agent.stopping.store(true, Ordering::SeqCst);
+    // A join or leave already on the network gets a moment to be saved and told before the
+    // writer freezes (no new one starts now).
+    let settle = Instant::now() + STOP_TIME / 2;
+    while agent.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < settle {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (done, writer_idle) = oneshot::channel();
     let _ = agent.writer.send(Change::Stop { done });
+    // agent.json goes before the channel closes, so no command reads a pipe name that another
+    // program could take in between. After a lost lock these files may be another program's now.
+    if lost.is_none() {
+        let _ = std::fs::remove_file(&agent_file);
+    }
     listener.abort();
     let _ = listener.await;
     drop(alive);
@@ -1402,10 +1436,8 @@ pub async fn run(root: &Path, lock: Lock, invite: Option<Option<String>>) -> Res
         let _ = router.shutdown().await;
     })
     .await;
-    // After a lost lock these files may be another program's now.
+    #[cfg(unix)]
     if lost.is_none() {
-        let _ = std::fs::remove_file(&agent_file);
-        #[cfg(unix)]
         let _ = std::fs::remove_file(root.join(wire::SOCKET_FILE));
     }
     drop(lock);

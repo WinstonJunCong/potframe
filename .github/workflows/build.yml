@@ -86,7 +86,11 @@ jobs:
       - name: Agent checks (Windows)
         if: matrix.program == 'potframe-team' && runner.os == 'Windows'
         shell: pwsh
-        run: ../.github/scripts/agent-checks.ps1 target/release/potframe-team.exe
+        # A test build: the runner is always elevated, and only test builds read the setting that
+        # lets run start there anyway (the shipped .exe refuses).
+        run: |
+          cargo build --locked --features test-hooks --target-dir target/hooks
+          ../.github/scripts/agent-checks.ps1 target/hooks/debug/potframe-team.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.FILE }}

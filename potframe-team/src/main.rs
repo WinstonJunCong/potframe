@@ -253,8 +253,7 @@ async fn go(cmd: Cmd) -> Result<i32, Boxed> {
         warn(&warning);
     }
     folder::secure_top(&root)?;
-    let wait = std::env::var("POTFRAME_WAIT_SECS")
-        .ok()
+    let wait = test_setting("POTFRAME_WAIT_SECS")
         .and_then(|s| s.parse().ok())
         .map_or(Duration::from_secs(60), Duration::from_secs);
     let started = Instant::now();
@@ -299,7 +298,7 @@ async fn on_files(root: &Path, cmd: Cmd, lock: Lock) -> Result<(), Boxed> {
     // normal programs drive an administrator one (and, later, the Blender it starts).
     #[cfg(windows)]
     if matches!(cmd, Cmd::Run | Cmd::Invite { .. })
-        && std::env::var_os("POTFRAME_TEST_ALLOW_ELEVATED").is_none()
+        && test_setting("POTFRAME_TEST_ALLOW_ELEVATED").is_none()
     {
         match win::is_elevated() {
             Ok(false) => {}

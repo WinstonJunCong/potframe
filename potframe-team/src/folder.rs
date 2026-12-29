@@ -538,7 +538,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let held = Lock::try_take(dir.path()).unwrap().unwrap();
         fs::remove_file(dir.path().join(LOCK_FILE)).unwrap();
-        assert!(!held.still_at_path());
+        assert!(!held.still_at_path(), "deleted");
+        fs::write(dir.path().join(LOCK_FILE), b"").unwrap();
+        assert!(!held.still_at_path(), "made again: another file");
     }
 
     fn old_folder(old: &Path) {
