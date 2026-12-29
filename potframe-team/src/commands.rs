@@ -77,18 +77,6 @@ pub fn members(
     Ok(())
 }
 
-pub fn removed_notice(team: &Team, me: &EndpointId) -> String {
-    let how = if team.left_by(me) {
-        "left"
-    } else {
-        "was removed from"
-    };
-    format!(
-        "This PC {how} team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <your-name>",
-        team.name
-    )
-}
-
 /// A new team with just this PC in it, and where it goes. Nothing is saved yet.
 pub fn create(
     root: &Path,
@@ -112,7 +100,7 @@ pub fn remove(
     name: &str,
     want: Option<&str>,
 ) -> Result<(usize, Team, String), String> {
-    let i = pick_team(found, want)?;
+    let i = pick_my_team(found, me, want)?;
     let mut team = found[i].team.clone();
     team.remove(name, me, now())?;
     let said = format!(
@@ -128,7 +116,7 @@ pub fn leave(
     me: &EndpointId,
     want: Option<&str>,
 ) -> Result<(usize, Team), String> {
-    let i = pick_team(found, want)?;
+    let i = pick_my_team(found, me, want)?;
     let mut team = found[i].team.clone();
     team.leave(me, now())?;
     Ok((i, team))

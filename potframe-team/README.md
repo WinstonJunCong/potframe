@@ -24,7 +24,7 @@ potframe-team members --team studio   # with several teams: say which one (also 
 
 `run` prints `online: NAME` / `offline: NAME` as members come and go, and `joined: NAME` when someone uses your invite. A PC can be in several teams (`create` or `join` again); `run` then covers all of them and ends each line with the team, like `online: bob (studio)`.
 
-`--team` takes a team name or the start of its id. It is optional while the PC is in one team. With several, `members` lists them all, while `remove`, `leave` and `run --invite` stop and list the team names if you do not say which. A command with a missing word says what is missing and shows only its own usage line.
+`--team` takes a team name or the start of its id. It is optional while the PC is in one team. With several, `members` lists them all. `remove`, `leave` and `run --invite` only offer the teams this PC is still in: with one of those it needs no `--team`, with several they stop and list them, and naming a team the PC left or was removed from says so. A command with a missing word says what is missing and shows only its own usage line.
 
 ## How it works
 

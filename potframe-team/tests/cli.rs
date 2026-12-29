@@ -187,7 +187,8 @@ fn leaving_tells_the_members_and_a_fresh_invite_brings_the_pc_back() {
     assert!(run_ok(b.path(), &["members"]).contains("no longer"));
     assert!(run_err(b.path(), &["run"]).contains("new invite code"));
     // Leaving again is refused, and the key and folder are kept.
-    assert!(run_err(b.path(), &["leave"]).contains("not in team"));
+    let err = run_err(b.path(), &["leave"]);
+    assert!(err.contains("This PC left team studio"), "{err}");
     assert_eq!(std::fs::read(b.path().join("key")).unwrap(), key_before);
 
     // A fresh invite brings him back with the same key.
@@ -402,8 +403,19 @@ fn a_pc_in_two_teams_runs_both_and_leaving_one_leaves_the_other_online() {
         carol.seen
     );
     assert_eq!(std::fs::read(b.path().join("key")).unwrap(), key);
-    // Leaving class too leaves nothing to run.
-    run_ok(b.path(), &["leave", "--team", "class"]);
+    // Studio is not bob's any more: naming it says so, and the commands that act on a team
+    // pick the one he is still in without --team.
+    for args in [
+        &["leave", "--team", "studio"][..],
+        &["remove", "alice", "--team", "studio"],
+        &["run", "--invite", "--team", "studio"],
+    ] {
+        let err = run_err(b.path(), args);
+        assert!(err.contains("This PC left team studio"), "{args:?}: {err}");
+    }
+    // Leaving class too, without naming it, leaves nothing to run.
+    let out = run_ok(b.path(), &["leave"]);
+    assert!(out.contains("Left team class"), "{out}");
     bob.wait_exit();
     assert!(run_err(b.path(), &["run"]).contains("out of all of them"));
 }

@@ -688,3 +688,27 @@ fn the_last_leave_waits_for_a_slow_member_before_the_agent_stops() {
     );
     assert!(alice.wait_exit().success());
 }
+
+#[test]
+fn run_invite_for_one_team_says_nothing_about_teams_this_pc_left() {
+    let a = home();
+    run_ok(a.path(), &["create", "studio", "alice"]);
+    run_ok(a.path(), &["create", "class", "alice"]);
+    run_ok(a.path(), &["leave", "--team", "studio"]);
+    let mut alice = Running::start(a.path(), &["--invite", "--team", "class"]);
+    assert!(alice.first_line().starts_with("pf1-"));
+    let mut errs = vec![];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match alice.errs.recv_timeout(left) {
+            Ok(l) if l.starts_with("Running.") => break,
+            Ok(l) => errs.push(l),
+            Err(_) => panic!("run never said it was running; said {errs:?}"),
+        }
+    }
+    assert!(!errs.iter().any(|l| l.contains("studio")), "{errs:?}");
+    // Plain `leave` picks class, the one team this PC is still in.
+    let out = run_ok(a.path(), &["leave"]);
+    assert!(out.contains("Left team class"), "{out}");
+    assert!(alice.wait_exit().success());
+}
