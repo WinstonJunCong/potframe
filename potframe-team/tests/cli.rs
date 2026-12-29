@@ -405,6 +405,7 @@ fn a_pc_in_two_teams_runs_both_and_leaving_one_leaves_the_other_online() {
     assert_eq!(std::fs::read(b.path().join("key")).unwrap(), key);
     // Studio is not bob's any more: naming it says so, and the commands that act on a team
     // pick the one he is still in without --team.
+    let before = run_ok(b.path(), &["teams"]);
     for args in [
         &["leave", "--team", "studio"][..],
         &["remove", "alice", "--team", "studio"],
@@ -413,6 +414,11 @@ fn a_pc_in_two_teams_runs_both_and_leaving_one_leaves_the_other_online() {
         let err = run_err(b.path(), args);
         assert!(err.contains("This PC left team studio"), "{args:?}: {err}");
     }
+    assert_eq!(
+        run_ok(b.path(), &["teams"]),
+        before,
+        "a refused command changed nothing"
+    );
     // Leaving class too, without naming it, leaves nothing to run.
     let out = run_ok(b.path(), &["leave"]);
     assert!(out.contains("Left team class"), "{out}");

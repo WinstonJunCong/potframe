@@ -1261,17 +1261,17 @@ pub async fn run(root: &Path, lock: Lock, invite: Option<Option<String>>) -> Res
     if found.is_empty() {
         return Err("this PC is not in a team yet".into());
     }
-    // The invite is for one team, which must still have this PC in it. With one named, the
-    // teams this PC is out of were already said when it was chosen, or don't concern it.
+    // The invite is for one team, which must still have this PC in it. With a team named by
+    // --team, the other teams this PC is out of don't concern this command, so they go unsaid.
     let invite_idx = match &invite {
         Some(want) => Some(pick_my_team(&found, &me, want.as_deref())?),
-        None => {
-            for f in found.iter().filter(|f| !f.team.is_member(&me)) {
-                warn(&removed_notice(&f.team, &me));
-            }
-            None
-        }
+        None => None,
     };
+    if !matches!(invite, Some(Some(_))) {
+        for f in found.iter().filter(|f| !f.team.is_member(&me)) {
+            warn(&removed_notice(&f.team, &me));
+        }
+    }
     if found.iter().all(|f| !f.team.is_member(&me)) {
         return Err("no team to run: this PC is out of all of them".into());
     }

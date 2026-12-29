@@ -702,19 +702,40 @@ pub fn pick_my_team(found: &[Found], me: &EndpointId, want: Option<&str>) -> Res
     let mine: Vec<usize> = (0..found.len())
         .filter(|&i| found[i].team.is_member(me))
         .collect();
-    if mine.is_empty() && !found.is_empty() {
-        if let Ok(i) = pick_team(found, want) {
-            return Err(removed_notice(&found[i].team, me));
-        }
-        return Err("this PC is no longer in any team (potframe-team teams shows them). Ask a member for a new invite code, then run: potframe-team join <your-name>".into());
+    const OUT_OF_ALL: &str = "this PC is no longer in any team (potframe-team teams shows them). Ask a member for a new invite code, then run: potframe-team join <your-name>";
+    let Some(want) = want else {
+        return match (mine.as_slice(), found) {
+            ([], [only]) => Err(removed_notice(&only.team, me)),
+            ([], [_, _, ..]) => Err(OUT_OF_ALL.into()),
+            _ => pick_among(found, &mine, None),
+        };
+    };
+    // A name wins over the start of an id across every team, those this PC is out of included,
+    // so an old team's name never lands on another team whose id happens to start with it.
+    let named: Vec<usize> = (0..found.len())
+        .filter(|&i| found[i].team.name == want)
+        .collect();
+    let hits = if named.is_empty() {
+        (0..found.len())
+            .filter(|&i| found[i].team.id.starts_with(want))
+            .collect()
+    } else {
+        named.clone()
+    };
+    let in_hits: Vec<usize> = hits.iter().copied().filter(|i| mine.contains(i)).collect();
+    match (hits.as_slice(), in_hits.as_slice()) {
+        // Nothing has that name or id: say which teams can be chosen.
+        ([], _) if mine.is_empty() && !found.is_empty() => Err(OUT_OF_ALL.into()),
+        ([], _) => pick_among(found, &mine, Some(want)),
+        // Only teams this PC is out of: say so.
+        ([first, ..], []) => Err(removed_notice(&found[*first].team, me)),
+        // A shared name picks the team this PC is in; two of them still need telling apart.
+        (_, [one]) if !named.is_empty() => Ok(*one),
+        (_, _) if !named.is_empty() => pick_among(found, &in_hits, Some(want)),
+        // The start of an id: it has to point at one team, whichever.
+        ([one], _) => Ok(*one),
+        _ => pick_among(found, &hits, Some(want)),
     }
-    pick_among(found, &mine, want).map_err(|e| {
-        // Not one of this PC's teams, but one it was in: tell it that, not "no team matches".
-        match pick_team(found, want) {
-            Ok(i) if want.is_some() && !mine.contains(&i) => removed_notice(&found[i].team, me),
-            _ => e,
-        }
-    })
 }
 
 fn pick_among(found: &[Found], among: &[usize], want: Option<&str>) -> Result<usize, String> {
@@ -1350,6 +1371,18 @@ mod tests {
         let mut same = vec![mine("studio", "aaaaaa1"), mine("studio", "bbbbbb2")];
         same[0].team.leave(&me, 100).unwrap();
         assert_eq!(pick_my_team(&same, &me, Some("studio")), Ok(1));
+        // A name of a team it was removed from wins over the start of another team's id.
+        let mut hexes = vec![mine("01", "f00f001"), mine("render", "01a3b4c")];
+        hexes[0].team.remove("me", &id(), 100).unwrap();
+        let err = pick_my_team(&hexes, &me, Some("01")).unwrap_err();
+        assert!(err.contains("was removed from team 01"), "{err}");
+        assert_eq!(pick_my_team(&hexes, &me, Some("01a")), Ok(1));
+        // The start of an id that fits an old team and a current one needs more of the id.
+        let mut ids = vec![mine("old", "b64aaaa"), mine("new", "b12bbbb")];
+        ids[0].team.leave(&me, 100).unwrap();
+        let err = pick_my_team(&ids, &me, Some("b")).unwrap_err();
+        assert!(err.contains("several teams match"), "{err}");
+        assert_eq!(pick_my_team(&ids, &me, Some("b1")), Ok(1));
         assert!(
             pick_my_team(&[], &me, None)
                 .unwrap_err()
