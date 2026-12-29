@@ -750,15 +750,21 @@ fn a_stray_file_or_a_damaged_team_does_not_stop_the_other_teams() {
 // ---- the data folder ----
 
 #[test]
-fn a_data_folder_on_the_local_disk_gets_no_warning() {
+fn the_default_data_folder_on_the_local_disk_gets_no_warning() {
     let a = tempfile::tempdir().unwrap();
-    let out = cmd(a.path())
-        .args(["create", "studio", "alice"])
-        .output()
-        .unwrap();
+    // The default place (Linux: $XDG_DATA_HOME/potframe), not POTFRAME_HOME.
+    let mut c = Command::new(BIN);
+    c.env_remove("POTFRAME_HOME").env("XDG_DATA_HOME", a.path());
+    if cfg!(windows) {
+        c.env("POTFRAME_HOME", a.path()); // %LOCALAPPDATA% is the runner's own: leave it alone
+    }
+    let out = c.args(["create", "studio", "alice"]).output().unwrap();
     assert!(out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("warning"), "{err}");
+    if cfg!(unix) {
+        assert!(a.path().join("potframe/key").exists());
+    }
 }
 
 #[cfg(unix)]
@@ -802,4 +808,8 @@ fn a_data_folder_on_a_network_share_gets_a_warning() {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("is on a network drive"), "{err}");
+    assert!(
+        out.status.success(),
+        "a warning, then the command runs: {err}"
+    );
 }

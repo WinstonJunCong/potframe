@@ -307,9 +307,18 @@ pub fn secure_tree(dir: &Path) -> Result<(), String> {
 #[cfg(unix)]
 pub fn lock_down(dir: &Path, deep: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fn walk(path: &Path, depth: u32) -> std::io::Result<()> {
-        // Links are never followed out of the folder.
-        let meta = fs::symlink_metadata(path)?;
+    fn walk(path: &Path, depth: u32, top: bool) -> std::io::Result<()> {
+        // The data folder itself may be a link the user made; inside it, links are never followed.
+        let meta = match if top {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        } {
+            Ok(m) => m,
+            // Gone since the folder was listed: a save that another program just finished.
+            Err(e) if !top && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let want = if meta.is_dir() {
             0o700
         } else if meta.is_file() {
@@ -318,16 +327,19 @@ pub fn lock_down(dir: &Path, deep: bool) -> std::io::Result<()> {
             return Ok(());
         };
         if meta.permissions().mode() & 0o777 != want {
-            fs::set_permissions(path, fs::Permissions::from_mode(want))?;
+            match fs::set_permissions(path, fs::Permissions::from_mode(want)) {
+                Err(e) if !top && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                other => other?,
+            }
         }
         if meta.is_dir() && depth > 0 {
             for entry in fs::read_dir(path)? {
-                walk(&entry?.path(), depth - 1)?;
+                walk(&entry?.path(), depth - 1, false)?;
             }
         }
         Ok(())
     }
-    walk(dir, if deep { 3 } else { 0 })
+    walk(dir, if deep { 3 } else { 0 }, true)
 }
 
 /// Windows: owner and a protected access list for this account's SID, which everything inside
@@ -353,8 +365,12 @@ pub fn load_or_create_key(dir: &Path) -> Result<SecretKey, String> {
     }
     folder::make_private_dir(dir).map_err(err)?;
     let key = SecretKey::generate();
-    write_atomic(&path, &key.to_bytes()).map_err(err)?;
-    Ok(key)
+    match write_new(&path, &key.to_bytes()) {
+        Ok(()) => Ok(key),
+        // Another program made the key at the same moment: theirs is the one, use it.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_or_create_key(dir),
+        Err(e) => Err(err(e)),
+    }
 }
 
 /// A new file that only this user can read: 0600 on Linux; on Windows it inherits the folder's
@@ -389,6 +405,36 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
+    result
+}
+
+/// Like `write_atomic`, but never replaces a file that is there: `AlreadyExists` instead. Used
+/// for the key and the Windows move, where the file already there is the one to keep.
+pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}{TMP_SUFFIX}", random_hex(4)));
+    let result = (|| {
+        let mut f = create_private(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        // A hard link fails when the name is taken, so two programs never both win. A disk
+        // without hard links gets a plain create-new write.
+        match fs::hard_link(&tmp, path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                let mut f = create_private(path)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+            }
+            other => other?,
+        }
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
     result
 }
 
@@ -980,6 +1026,38 @@ mod tests {
         secure_tree(&home).unwrap();
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&folder.join("team.json")), 0o600);
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_one_that_is_there() {
+        let dir = tempdir().unwrap();
+        let key = dir.path().join("key");
+        write_new(&key, b"first").unwrap();
+        let e = write_new(&key, b"second").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&key).unwrap(), b"first");
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_that_is_a_link_is_made_private_through_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("key"), [1u8; 32]).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(real.join("key"), fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("pf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        secure_tree(&link).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&real), mode(&real.join("key"))), (0o700, 0o600));
     }
 
     #[cfg(unix)]

@@ -240,10 +240,8 @@ pub fn is_locked_to_me(dir: &Path) -> io::Result<bool> {
 
 /// Make a folder this user's alone: owner the token user, and a protected access list that
 /// grants that SID full control, inherited by everything inside. Nothing that is already right
-/// is changed. `deep` (the lock holder's pass) also gives everything inside, three levels down,
-/// only what it inherits from the folder, dropping entries of its own; otherwise only the
-/// folder itself is changed, so a command that only asks the agent never touches a file the
-/// agent may be saving.
+/// is changed. `deep` also gives everything inside, three levels down, only what it inherits
+/// from the folder, dropping entries of its own; otherwise only the folder itself is changed.
 pub fn lock_down(dir: &Path, deep: bool) -> io::Result<()> {
     let sid = token_user_sid()?;
     let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))?;
@@ -269,9 +267,14 @@ pub fn lock_down(dir: &Path, deep: bool) -> io::Result<()> {
 /// Give everything inside `dir` only the entries it inherits (full control for `who`). Links are
 /// never followed out of the folder.
 fn inherit_only(dir: &Path, who: &str, inherit: &Descriptor, depth: u32) -> io::Result<()> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let kind = entry.file_type()?;
+        // Gone since the folder was listed (a save another program just finished): skip it.
+        let kind = match entry.file_type() {
+            Err(e) if gone(&e) => continue,
+            other => other?,
+        };
         if kind.is_symlink() {
             continue;
         }
@@ -306,8 +309,9 @@ fn inherit_only(dir: &Path, who: &str, inherit: &Descriptor, depth: u32) -> io::
                     null_mut(),
                 )
             };
-            if err != 0 {
-                return Err(io::Error::from_raw_os_error(err as i32));
+            let e = io::Error::from_raw_os_error(err as i32);
+            if err != 0 && !gone(&e) {
+                return Err(e);
             }
         }
         if kind.is_dir() && depth > 0 {

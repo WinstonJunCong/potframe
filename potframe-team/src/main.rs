@@ -139,20 +139,22 @@ async fn main() {
 /// the roaming folder.
 fn prepare(cmd: Option<&str>) -> Result<PathBuf, String> {
     let root = folder::data_dir()?;
+    // The commands `dispatch` runs; anything else is a usage error that touches no folder.
     let known = [
         "create", "join", "teams", "members", "remove", "leave", "run",
     ];
     if !cmd.is_some_and(|c| known.contains(&c)) {
-        return Ok(root); // usage errors need no folder
+        return Ok(root);
     }
     #[cfg(unix)]
     folder::check_owner(&root)?;
-    secure_tree(&root)?;
+    // Before the privacy walk, which a network drive may refuse: the warning says why.
     if matches!(cmd, Some("run" | "create" | "join"))
         && let Some(warning) = folder::disk_warning(&root)
     {
         warn(&warning);
     }
+    secure_tree(&root)?;
     #[cfg(windows)]
     move_roaming_folder(&root)?;
     Ok(root)

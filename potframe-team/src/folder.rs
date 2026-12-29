@@ -121,7 +121,8 @@ fn place_of(path: &Path) -> Option<Place> {
 
 #[cfg(not(windows))]
 fn place_of(path: &Path) -> Option<Place> {
-    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    // Lossy: one mount point anywhere with a name that is not UTF-8 must not hide the rest.
+    let info = String::from_utf8_lossy(&fs::read("/proc/self/mountinfo").ok()?).into_owned();
     mount_place(&info, &path.to_string_lossy())
 }
 
@@ -249,9 +250,18 @@ pub fn move_old_folder(
     roaming: bool,
 ) -> Result<Vec<String>, String> {
     let err = |e: io::Error| format!("cannot move {} to {}: {e}", old.display(), new.display());
-    let old_key = fs::read(old.join("key")).ok();
-    let new_key = fs::read(new.join("key")).ok();
-    let left = old_key.is_some() || old.join("teams").exists() || old.join("team.json").exists();
+    // Only a missing file counts as missing: a key that cannot be read just now (antivirus, a
+    // sharing violation) stops the move rather than leave the teams without it.
+    let read = |p: PathBuf| match fs::read(&p) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let old_key = read(old.join("key")).map_err(err)?;
+    let new_key = read(new.join("key")).map_err(err)?;
+    let left = old_key.is_some()
+        || old.join("teams").try_exists().map_err(err)?
+        || old.join("team.json").try_exists().map_err(err)?;
     if !left {
         return Ok(vec![]);
     }
@@ -273,10 +283,10 @@ pub fn move_old_folder(
         )]);
     }
     copy_missing(&old.join("teams"), &new.join("teams")).map_err(err)?;
-    if old.join("team.json").exists() && !new.join("team.json").exists() {
+    if old.join("team.json").try_exists().map_err(err)? {
         copy_file(&old.join("team.json"), &new.join("team.json")).map_err(err)?;
     }
-    if old_key.is_some() && new_key.is_none() {
+    if old_key.is_some() {
         copy_file(&old.join("key"), &new.join("key")).map_err(err)?;
     }
     crate::write_atomic(&old.join("moved.txt"), computer.as_bytes()).map_err(err)?;
@@ -320,15 +330,20 @@ fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
         let target = to.join(entry.file_name());
         if kind.is_dir() {
             copy_missing(&entry.path(), &target)?;
-        } else if kind.is_file() && !target.exists() {
+        } else if kind.is_file() {
             copy_file(&entry.path(), &target)?;
         }
     }
     Ok(())
 }
 
+/// Copy unless `to` is there: what is already in the new folder (from an earlier, cut-short move
+/// or another program moving at the same moment) is never replaced.
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-    crate::write_atomic(to, &fs::read(from)?)
+    match crate::write_new(to, &fs::read(from)?) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -445,6 +460,21 @@ mod tests {
         assert_eq!(
             fs::read(n.path().join("teams/class/team.json")).unwrap(),
             b"{class}"
+        );
+        assert_eq!(fs::read(n.path().join("key")).unwrap(), [7u8; 32]);
+    }
+
+    #[test]
+    fn a_move_never_replaces_what_the_new_folder_already_has() {
+        let (o, n) = (tempdir().unwrap(), tempdir().unwrap());
+        old_folder(o.path());
+        // Another program finished this file first, and saved a change to it since.
+        fs::create_dir_all(n.path().join("teams/studio")).unwrap();
+        fs::write(n.path().join("teams/studio/team.json"), b"{newer}").unwrap();
+        move_old_folder(o.path(), n.path(), "PC-1", false).unwrap();
+        assert_eq!(
+            fs::read(n.path().join("teams/studio/team.json")).unwrap(),
+            b"{newer}"
         );
         assert_eq!(fs::read(n.path().join("key")).unwrap(), [7u8; 32]);
     }
