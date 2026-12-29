@@ -9,6 +9,9 @@ $env:POTFRAME_TEST_ALLOW_ELEVATED = '1'
 
 & $team create ci alice
 if ($LASTEXITCODE) { throw 'create failed' }
+$user = 'pfcheck'
+$agent = $null
+try {
 $agent = Start-Process $team -ArgumentList 'run' -PassThru -NoNewWindow `
   -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'agent.out') `
   -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'agent.err')
@@ -22,12 +25,10 @@ if (-not $ready) { throw 'the agent never answered' }
 
 $address = (Get-Content (Join-Path $env:POTFRAME_HOME 'agent.json') -Raw | ConvertFrom-Json).address
 $name = $address -replace '^\\\\\.\\pipe\\', ''
-$user = 'pfcheck'
 # 14 characters at most: net asks a yes/no question about longer passwords and gives up.
 $password = 'Pf-' + [guid]::NewGuid().ToString('N').Substring(0, 9) + '!1'
 net user $user $password /add | Out-Null
 if ($LASTEXITCODE) { throw "could not make the test user $user" }
-try {
   # Log on as the test user inside this process and open the pipe while impersonating it; a second
   # process through Start-Process -Credential leaves no trace on the runner when it fails.
   Add-Type -TypeDefinition @"
@@ -50,14 +51,20 @@ public static class PfLogon {
     $who = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     if ($who -notlike "*\$user") { return "not impersonating: $who" }
     try {
-      $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, [System.IO.Pipes.PipeDirection]::InOut)
+      $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, [System.IO.Pipes.PipeDirection]::In)
       $c.Connect(3000); $c.Dispose(); 'connected'
     } catch [System.UnauthorizedAccessException] { 'denied' } catch { 'other: ' + $_.Exception.Message }
   })
   $token.Dispose()
   Write-Host "another user opening the agent's pipe: $answer"
   if ($answer -ne 'denied') { throw "another user's attempt to open the agent's pipe was not denied: $answer" }
+} catch {
+  foreach ($f in 'agent.out', 'agent.err') {
+    $p = Join-Path $env:RUNNER_TEMP $f
+    if (Test-Path $p) { Write-Host "--- $f"; Get-Content $p | Write-Host }
+  }
+  throw
 } finally {
-  net user $user /delete | Out-Null
-  Stop-Process -Id $agent.Id -Force -ErrorAction SilentlyContinue
+  net user $user /delete 2>$null | Out-Null
+  if ($agent) { Stop-Process -Id $agent.Id -Force -ErrorAction SilentlyContinue }
 }

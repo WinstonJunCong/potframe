@@ -31,5 +31,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
 ] }
 
+[features]
+# Reads the test-only settings (see README, Testing) in a release build; debug builds always do.
+test-hooks = []
+
 [dev-dependencies]
 tempfile = "3.27.0"

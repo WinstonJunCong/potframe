@@ -26,6 +26,19 @@ count() {
   echo "${n:-0}"
 }
 
+# wait_last <file> <name> <state> <seconds> <what>: wait until the newest online/offline line
+# about <name> says <state>, so a link that came and went earlier can't stand in for it.
+wait_last() {
+  local deadline=$((SECONDS + $4))
+  until [ "$(grep -E "^(online|offline): $2\$" "$1" 2>/dev/null | tail -n 1)" = "$3: $2" ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "::error::$5 did not happen within $4 seconds"
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 # wait_for <file> <pattern> <seconds> <what> [<count>]: wait until more than <count> (default 0)
 # lines of <file> match <pattern>. Pass the count from before an action, so an older line
 # can't stand in for a new one.

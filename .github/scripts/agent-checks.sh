@@ -5,6 +5,7 @@
 set -euo pipefail
 TEAM=$(realpath "$1")
 work=$(mktemp -d)
+chmod 755 "$work" # so only the data folder's own permissions can keep another account out
 export POTFRAME_HOME="$work/pf"
 cd "$work"
 fail() { echo "::error::$*"; exit 1; }

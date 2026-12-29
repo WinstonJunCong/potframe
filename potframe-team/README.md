@@ -43,7 +43,7 @@ potframe/
   teams/studio/team.json   one folder per team
   teams/class/team.json
   agent.lock               stays once made: whoever holds it is the only one writing here
-  agent.json               only while run is going: how commands reach it (and a secret token)
+  agent.json               only while run is going: how commands reach it (and two secret tokens)
   agent.sock               Linux, only while run is going: the channel commands use
 ```
 
@@ -92,7 +92,7 @@ Leave `run` going on both PCs for every step; the other commands ask it. The `te
 
 ## Testing
 
-`cargo test` runs the unit tests and end-to-end tests where each "PC" is a real `potframe-team` process with its own `POTFRAME_HOME`. Four settings exist only for tests and are read from the environment:
+`cargo test` runs the unit tests and end-to-end tests where each "PC" is a real `potframe-team` process with its own `POTFRAME_HOME`. Four settings exist only for tests and are read from the environment, by debug builds (what `cargo test` runs) or a build with `--features test-hooks`; a release build ignores them:
 
 - `POTFRAME_WAIT_SECS`: how long a command waits for a busy data folder (default 60).
 - `POTFRAME_SYNC_SECS`: how often linked members swap lists (default 5), stretched so a test can tell a swap that came at once from a regular one.

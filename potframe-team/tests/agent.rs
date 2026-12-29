@@ -226,7 +226,6 @@ fn a_slow_join_does_not_hold_up_teammates_and_an_agent_stopped_mid_join_is_repor
     // Bob's swaps every 5 s keep being answered: no offline line while the join waits.
     let seen = alice.lines_for(Duration::from_secs(12));
     assert!(!seen.iter().any(|l| l.starts_with("offline")), "{seen:?}");
-    assert!(joining.child.id() > 0);
     // The agent goes away before the inviter answers.
     alice.child.kill().unwrap();
     let (ok, _, err) = joining.finish(Duration::from_secs(30));
@@ -413,8 +412,8 @@ fn an_agent_whose_window_closed_keeps_working_and_stops_cleanly() {
 fn a_removal_and_a_list_swap_at_the_same_moment_are_both_saved() {
     let (a, b, c, d) = (home(), home(), home(), home());
     run_ok(a.path(), &["create", "studio", "alice"]);
-    // Alice's commands wait 15 s for their turn, so the swap from bob arrives during her remove
-    // even when the joins wait for a relay.
+    // Alice's writer waits 15 s before her remove, so bob's swap is queued during it (and her
+    // links may drop meanwhile): both are applied, one after the other, and both are saved.
     let hold = [("POTFRAME_TEST_HOLD_WRITER", "15")];
     let mut alice = Running::start_env(a.path(), &["--invite"], &hold);
     join_ok(d.path(), &alice.first_line(), "dave");

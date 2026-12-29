@@ -230,6 +230,9 @@ pub async fn join_alone(root: &Path, code: &str, my_name: &str) -> Result<(), Bo
         // What this PC knew of the team before it left or was removed still counts (as in the agent).
         Some(f) => {
             team.merge_removed(&f.team.removed);
+            if !team.is_member(&me) {
+                return Err("this PC left or was removed from this team later than the inviter added it back (their clock may be behind); ask another member for a new invite code".into());
+            }
             f.dir.clone()
         }
         None => folder_for(root, &team.name, &team.id)?,

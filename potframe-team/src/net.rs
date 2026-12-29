@@ -53,7 +53,7 @@ pub const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
 pub fn sync_every() -> Duration {
     static SYNC: OnceLock<Duration> = OnceLock::new();
     *SYNC.get_or_init(|| {
-        let secs = std::env::var("POTFRAME_SYNC_SECS").ok();
+        let secs = potframe_team::test_setting("POTFRAME_SYNC_SECS");
         Duration::from_secs(secs.and_then(|s| s.parse().ok()).unwrap_or(5))
     })
 }
