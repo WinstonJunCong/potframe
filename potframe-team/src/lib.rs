@@ -676,8 +676,69 @@ pub fn migrate_old_layout(root: &Path) -> Result<(), String> {
     fs::rename(&old, dir.join("team.json")).map_err(err)
 }
 
+/// What this PC is told about a team it is no longer in.
+pub fn removed_notice(team: &Team, me: &EndpointId) -> String {
+    let how = if team.left_by(me) {
+        "left"
+    } else {
+        "was removed from"
+    };
+    format!(
+        "This PC {how} team {} and is no longer in it. Ask a member for a new invite code, then run: potframe-team join <your-name>",
+        team.name
+    )
+}
+
 /// Choose one team: by `--team` (a name, or the start of an id), or the only one there is.
+/// Every team on this PC counts, those it is out of included (for `members`).
 pub fn pick_team(found: &[Found], want: Option<&str>) -> Result<usize, String> {
+    pick_among(found, &(0..found.len()).collect::<Vec<_>>(), want)
+}
+
+/// Choose one of the teams this PC is still in, for `leave`, `remove` and `run --invite`: the
+/// only one, or the one `--team` names. A name that fits only a team this PC left or was
+/// removed from says so.
+pub fn pick_my_team(found: &[Found], me: &EndpointId, want: Option<&str>) -> Result<usize, String> {
+    let mine: Vec<usize> = (0..found.len())
+        .filter(|&i| found[i].team.is_member(me))
+        .collect();
+    const OUT_OF_ALL: &str = "this PC is no longer in any team (potframe-team teams shows them). Ask a member for a new invite code, then run: potframe-team join <your-name>";
+    let Some(want) = want else {
+        return match (mine.as_slice(), found) {
+            ([], [only]) => Err(removed_notice(&only.team, me)),
+            ([], [_, _, ..]) => Err(OUT_OF_ALL.into()),
+            _ => pick_among(found, &mine, None),
+        };
+    };
+    // A name wins over the start of an id across every team, those this PC is out of included,
+    // so an old team's name never lands on another team whose id happens to start with it.
+    let named: Vec<usize> = (0..found.len())
+        .filter(|&i| found[i].team.name == want)
+        .collect();
+    let hits = if named.is_empty() {
+        (0..found.len())
+            .filter(|&i| found[i].team.id.starts_with(want))
+            .collect()
+    } else {
+        named.clone()
+    };
+    let in_hits: Vec<usize> = hits.iter().copied().filter(|i| mine.contains(i)).collect();
+    match (hits.as_slice(), in_hits.as_slice()) {
+        // Nothing has that name or id: say which teams can be chosen.
+        ([], _) if mine.is_empty() && !found.is_empty() => Err(OUT_OF_ALL.into()),
+        ([], _) => pick_among(found, &mine, Some(want)),
+        // Only teams this PC is out of: say so.
+        ([first, ..], []) => Err(removed_notice(&found[*first].team, me)),
+        // A shared name picks the team this PC is in; two of them still need telling apart.
+        (_, [one]) if !named.is_empty() => Ok(*one),
+        (_, _) if !named.is_empty() => pick_among(found, &in_hits, Some(want)),
+        // The start of an id: it has to point at one team, whichever.
+        ([one], _) => Ok(*one),
+        _ => pick_among(found, &hits, Some(want)),
+    }
+}
+
+fn pick_among(found: &[Found], among: &[usize], want: Option<&str>) -> Result<usize, String> {
     let describe = |hits: &[usize]| {
         hits.iter()
             .map(|&i| format!("{} ({})", found[i].team.name, short_id(&found[i].team.id)))
@@ -685,30 +746,34 @@ pub fn pick_team(found: &[Found], want: Option<&str>) -> Result<usize, String> {
             .join(", ")
     };
     let Some(want) = want else {
-        return match found.len() {
-            0 => Err("this PC is not in a team yet".into()),
-            1 => Ok(0),
+        return match among {
+            [] => Err("this PC is not in a team yet".into()),
+            [only] => Ok(*only),
             _ => Err(format!(
                 "this PC is in several teams, choose one with --team <name>: {}",
-                describe(&(0..found.len()).collect::<Vec<_>>())
+                describe(among)
             )),
         };
     };
-    let by_name: Vec<usize> = (0..found.len())
+    let by_name: Vec<usize> = among
+        .iter()
+        .copied()
         .filter(|&i| found[i].team.name == want)
         .collect();
     let hits = if by_name.is_empty() {
-        (0..found.len())
+        among
+            .iter()
+            .copied()
             .filter(|&i| found[i].team.id.starts_with(want))
             .collect()
     } else {
         by_name
     };
     match hits.len() {
-        0 if found.is_empty() => Err("this PC is not in a team yet".into()),
+        0 if among.is_empty() => Err("this PC is not in a team yet".into()),
         0 => Err(format!(
             "no team matches {want}; this PC is in: {}",
-            describe(&(0..found.len()).collect::<Vec<_>>())
+            describe(among)
         )),
         1 => Ok(hits[0]),
         _ => Err(format!(
@@ -1269,6 +1334,60 @@ mod tests {
         assert_eq!(pick_team(&teams, Some("bbb")), Ok(1));
         let err = pick_team(&teams, Some("studio")).unwrap_err();
         assert!(err.contains("aaaaaa") && err.contains("bbbbbb"), "{err}");
+    }
+
+    #[test]
+    fn only_teams_this_pc_is_still_in_are_picked_for_leave_remove_and_invite() {
+        let me = id();
+        let mine = |name: &str, team_id: &str| {
+            let mut team = Team::new(name, "me", me);
+            team.id = team_id.into();
+            Found {
+                dir: PathBuf::from(name),
+                team,
+            }
+        };
+        let mut teams = vec![mine("test", "b6479d1"), mine("test-01", "9949831")];
+        teams[0].team.leave(&me, 100).unwrap();
+        // Without --team: the one team still this PC's, not a list with the one it left.
+        assert_eq!(pick_my_team(&teams, &me, None), Ok(1));
+        assert_eq!(pick_my_team(&teams, &me, Some("test-01")), Ok(1));
+        // Naming the team it left says so, by name or by id.
+        for want in ["test", "b64"] {
+            let err = pick_my_team(&teams, &me, Some(want)).unwrap_err();
+            assert!(err.contains("This PC left team test "), "{want}: {err}");
+        }
+        // `members` still reaches every team.
+        assert_eq!(pick_team(&teams, Some("test")), Ok(0));
+        // Out of every team: the only one, or the one named, is told apart.
+        teams[1].team.leave(&me, 100).unwrap();
+        let err = pick_my_team(&teams, &me, None).unwrap_err();
+        assert!(err.contains("no longer in any team"), "{err}");
+        let err = pick_my_team(&teams, &me, Some("test-01")).unwrap_err();
+        assert!(err.contains("left team test-01"), "{err}");
+        let err = pick_my_team(&teams[1..], &me, None).unwrap_err();
+        assert!(err.contains("left team test-01"), "{err}");
+        // A name shared by a team it is in and one it left picks the one it is in.
+        let mut same = vec![mine("studio", "aaaaaa1"), mine("studio", "bbbbbb2")];
+        same[0].team.leave(&me, 100).unwrap();
+        assert_eq!(pick_my_team(&same, &me, Some("studio")), Ok(1));
+        // A name of a team it was removed from wins over the start of another team's id.
+        let mut hexes = vec![mine("01", "f00f001"), mine("render", "01a3b4c")];
+        hexes[0].team.remove("me", &id(), 100).unwrap();
+        let err = pick_my_team(&hexes, &me, Some("01")).unwrap_err();
+        assert!(err.contains("was removed from team 01"), "{err}");
+        assert_eq!(pick_my_team(&hexes, &me, Some("01a")), Ok(1));
+        // The start of an id that fits an old team and a current one needs more of the id.
+        let mut ids = vec![mine("old", "b64aaaa"), mine("new", "b12bbbb")];
+        ids[0].team.leave(&me, 100).unwrap();
+        let err = pick_my_team(&ids, &me, Some("b")).unwrap_err();
+        assert!(err.contains("several teams match"), "{err}");
+        assert_eq!(pick_my_team(&ids, &me, Some("b1")), Ok(1));
+        assert!(
+            pick_my_team(&[], &me, None)
+                .unwrap_err()
+                .contains("not in a team yet")
+        );
     }
 
     #[test]

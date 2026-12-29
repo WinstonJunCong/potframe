@@ -337,13 +337,7 @@ impl Writer {
         out: &mut LineOut,
         err: &mut LineOut,
     ) -> Result<(), String> {
-        let i = pick_team(found, want)?;
-        let team = &found[i].team;
-        if !team.is_member(&self.agent.me) {
-            return Err(
-                "this PC is no longer in that team, so it cannot invite anyone to it".into(),
-            );
-        }
+        let team = &found[pick_my_team(found, &self.agent.me, want)?].team;
         let code = open_invite(&mut self.invites, team, &self.agent.endpoint);
         say!(err, "{INVITE_LINE}");
         say!(out, "{code}");
@@ -516,7 +510,7 @@ impl Writer {
             }
         };
         if was_in == Some(true) && !team.is_member(&me) {
-            warn(&commands::removed_notice(&team, &me));
+            warn(&removed_notice(&team, &me));
             self.invites.close(&team.id);
         }
         self.agent.wake(&team.id);
@@ -1267,19 +1261,19 @@ pub async fn run(root: &Path, lock: Lock, invite: Option<Option<String>>) -> Res
     if found.is_empty() {
         return Err("this PC is not in a team yet".into());
     }
-    // The invite is for one team, which must still have this PC in it.
+    // The invite is for one team, which must still have this PC in it. With a team named by
+    // --team, the other teams this PC is out of don't concern this command, so they go unsaid.
     let invite_idx = match &invite {
-        Some(want) => Some(pick_team(&found, want.as_deref())?),
+        Some(want) => Some(pick_my_team(&found, &me, want.as_deref())?),
         None => None,
     };
-    for f in found.iter().filter(|f| !f.team.is_member(&me)) {
-        warn(&commands::removed_notice(&f.team, &me));
+    if !matches!(invite, Some(Some(_))) {
+        for f in found.iter().filter(|f| !f.team.is_member(&me)) {
+            warn(&removed_notice(&f.team, &me));
+        }
     }
     if found.iter().all(|f| !f.team.is_member(&me)) {
         return Err("no team to run: this PC is out of all of them".into());
-    }
-    if invite_idx.is_some_and(|i| !found[i].team.is_member(&me)) {
-        return Err("this PC is no longer in that team, so it cannot invite anyone to it".into());
     }
     #[cfg(unix)]
     socket_path(root)?;
