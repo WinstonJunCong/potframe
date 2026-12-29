@@ -3,7 +3,7 @@ name = "potframe-team"
 version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-only"
-# Iroh 1.7 and its parts need 1.91.
+# File::try_lock needs 1.89; Iroh 1.7 and its parts need 1.91.
 rust-version = "1.91"
 
 [dependencies]
@@ -12,7 +12,7 @@ getrandom = "0.4.4"
 iroh = "1.7.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -24,11 +24,16 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_GroupPolicy",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
+
+[features]
+# Reads the test-only settings (see README, Testing) in a release build; debug builds always do.
+test-hooks = []
 
 [dev-dependencies]
 tempfile = "3.27.0"

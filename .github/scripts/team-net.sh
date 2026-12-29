@@ -26,6 +26,19 @@ count() {
   echo "${n:-0}"
 }
 
+# wait_last <file> <name> <state> <seconds> <what>: wait until the newest online/offline line
+# about <name> says <state>, so a link that came and went earlier can't stand in for it.
+wait_last() {
+  local deadline=$((SECONDS + $4))
+  until [ "$(grep -E "^(online|offline): $2\$" "$1" 2>/dev/null | tail -n 1)" = "$3: $2" ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "::error::$5 did not happen within $4 seconds"
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 # wait_for <file> <pattern> <seconds> <what> [<count>]: wait until more than <count> (default 0)
 # lines of <file> match <pattern>. Pass the count from before an action, so an older line
 # can't stand in for a new one.
@@ -53,5 +66,18 @@ expect_members() {
   fi
   for n in "$@"; do
     printf '%s\n' "$current" | grep -q "^  $n  " || { echo "::error::$n is not a current member"; return 1; }
+  done
+}
+
+# wait_members <text> <seconds>: wait until `members` on this PC shows <text>.
+wait_members() {
+  local deadline=$((SECONDS + $2))
+  until timeout 30 "$TEAM" members | grep -qF -- "$1"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      timeout 30 "$TEAM" members || true
+      echo "::error::members did not show $1 within $2 seconds"
+      return 1
+    fi
+    sleep 2
   done
 }

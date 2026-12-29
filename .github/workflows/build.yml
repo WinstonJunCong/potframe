@@ -42,8 +42,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # --locked: use exactly the dependency versions in Cargo.lock.
-      - run: cargo test --release --locked
+      # --locked: use exactly the dependency versions in Cargo.lock. The team tests set
+      # test-only settings, which a release build reads only with the test-hooks feature;
+      # the next step builds the shipped program without it.
+      - run: cargo test --release --locked ${{ matrix.program == 'potframe-team' && '--features test-hooks' || '' }}
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -79,6 +81,18 @@ jobs:
       - name: Folder checks (Linux)
         if: matrix.program == 'potframe-team' && runner.os == 'Linux'
         run: bash ../.github/scripts/folder-checks.sh target/release/potframe-team
+      # The team agent's channel is for this account alone (add-team-agent tasks 2.1, 2.2, 2.6).
+      - name: Agent checks (Linux)
+        if: matrix.program == 'potframe-team' && runner.os == 'Linux'
+        run: bash ../.github/scripts/agent-checks.sh target/release/potframe-team
+      - name: Agent checks (Windows)
+        if: matrix.program == 'potframe-team' && runner.os == 'Windows'
+        shell: pwsh
+        # A test build: the runner is always elevated, and only test builds read the setting that
+        # lets run start there anyway (the shipped .exe refuses).
+        run: |
+          cargo build --locked --features test-hooks --target-dir target/hooks
+          ../.github/scripts/agent-checks.ps1 target/hooks/debug/potframe-team.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.FILE }}

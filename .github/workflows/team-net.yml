@@ -4,7 +4,8 @@ name: team-net
 # way two PCs in different homes do: through Iroh's public relay, which is what PotFrame uses
 # today. Linux creates the team and invites, Windows joins, both see each other online and the
 # member list on both is exactly the two of them, Windows fetches a file with potframe-send and
-# checks its hash, then Linux removes Windows and both see it.
+# checks its hash, Windows leaves and joins again with a fresh code from Linux's running agent
+# (no restart), then Linux removes Windows and both see it.
 #
 # Not a required check: it depends on Iroh's public relay, so it stays informational until
 # PotFrame has its own relay. A first job checks Iroh's relays; if none answers, the test is
@@ -13,7 +14,8 @@ name: team-net
 #
 # The two jobs hand files to each other while both run (artifacts, polled through the API):
 # Windows' public key, then Linux's invite code encrypted to it plus the file ticket, then
-# Windows' "done checking" signal. A job that fails says so with one more artifact, so its
+# Windows' "done checking" signal, then a second invite code after Windows has left, then
+# Windows' "back and checked" signal. A job that fails says so with one more artifact, so its
 # partner stops waiting. Re-run ALL jobs, never just one: a single re-run job would wait for
 # a partner that is not there. The invite code never reaches a log: it goes
 # to a file, is masked, and only travels encrypted to a key that exists only in this run.
@@ -50,8 +52,7 @@ concurrency:
 env:
   # Each PC keeps its team files in its own folder for this run.
   POTFRAME_HOME: ${{ github.workspace }}/../pf-home
-  # Windows runners are always elevated; the team agent (add-team-agent, task 2.2) refuses
-  # that outside tests. Nothing reads it yet.
+  # Windows runners are always elevated; run refuses that outside tests (add-team-agent).
   POTFRAME_TEST_ALLOW_ELEVATED: "1"
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   TEAM: ${{ github.workspace }}/target/release/potframe-team
@@ -61,6 +62,8 @@ env:
   KEY_ARTIFACT: team-net-pubkey-${{ github.run_attempt }}
   INVITE_ARTIFACT: team-net-invite-${{ github.run_attempt }}
   DONE_ARTIFACT: team-net-done-${{ github.run_attempt }}
+  REINVITE_ARTIFACT: team-net-reinvite-${{ github.run_attempt }}
+  BACK_ARTIFACT: team-net-back-${{ github.run_attempt }}
 
 defaults:
   run:
@@ -104,7 +107,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build
-        run: for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
+        run: for p in potframe-team potframe-send potframe-hash; do f=; [ "$p" = potframe-team ] && f="--features test-hooks"; (cd "$p" && cargo build --release --locked $f); done
 
       - name: Wait for the Windows PC
         env:
@@ -158,17 +161,50 @@ jobs:
           wait_for run.out '^online: win$' 90 "Windows showing as online"
           expect_members linux win
 
+      - name: Windows leaves, then a fresh code from the running agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source .github/scripts/team-net.sh
+          cd "$RUNNER_TEMP"
+          # Windows says when it has checked the members and fetched the file; then it leaves.
+          fetch_artifact "$DONE_ARTIFACT" done 10
+          wait_members '(left)' 120
+          wait_last run.out win offline 60 "Windows going offline after it left"
+          # Lines from before the rejoin can't count for it.
+          count run.out '^online: win$' > online.before
+          # run --invite asks the agent that is already running: no second run, no restart.
+          mkdir -p reinvite
+          timeout 60 "$TEAM" run --invite < /dev/null > reinvite.out 2> reinvite.err
+          code=$(head -n 1 reinvite.out)
+          echo "::add-mask::$code"
+          openssl rand -hex 32 > aes.key
+          printf '%s\n' "$code" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:aes.key -out reinvite/code.enc
+          openssl pkeyutl -encrypt -pubin -inkey key/pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in aes.key -out reinvite/aes.key.enc
+          rm aes.key reinvite.out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.REINVITE_ARTIFACT }}
+          path: ${{ runner.temp }}/reinvite/
+          retention-days: 1
+
+      - name: Windows joins again
+        run: |
+          source .github/scripts/team-net.sh
+          cd "$RUNNER_TEMP"
+          wait_for run.out '^joined: win$' 300 "Windows joining again" 1
+          wait_for run.out '^online: win$' 90 "Windows showing as online again" "$(cat online.before)"
+          expect_members linux win
+
       - name: Remove Windows
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
-          # Windows says when it has checked the members and fetched the file.
-          fetch_artifact "$DONE_ARTIFACT" done 10
+          # Windows says when it has checked the members after joining again.
+          fetch_artifact "$BACK_ARTIFACT" back 10
           before=$(count run.out '^offline: win$')
-          # shortcut: remove and run save the same team file with no lock, so a save at the same
-          # instant can lose the removal (a rare red run); the team agent's lock ends this.
           timeout 30 "$TEAM" remove win
           # Windows' run stops when it hears of the removal, so its link here drops.
           wait_for run.out '^offline: win$' 90 "Windows going offline after the removal" "$before"
@@ -183,7 +219,7 @@ jobs:
           # Line 1 of run.out is the invite code: leave it out. Only team.json from the data
           # folder: the key, and later files like the agent's token, stay behind.
           tail -n +2 run.out > logs/run.out 2>/dev/null || true
-          cp run.err send.err logs/ 2>/dev/null || true
+          cp run.err send.err reinvite.err logs/ 2>/dev/null || true
           (cd "$POTFRAME_HOME" && find . -type f -name team.json -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
@@ -221,7 +257,7 @@ jobs:
           persist-credentials: false
       - name: Build
         run: |
-          for p in potframe-team potframe-send potframe-hash; do (cd "$p" && cargo build --release --locked); done
+          for p in potframe-team potframe-send potframe-hash; do f=; [ "$p" = potframe-team ] && f="--features test-hooks"; (cd "$p" && cargo build --release --locked $f); done
           # Which tools Git Bash picks (Windows has its own timeout.exe and find.exe).
           type -a timeout find openssl gh; openssl version
       - name: Make this run's key pair
@@ -275,11 +311,42 @@ jobs:
           path: ${{ runner.temp }}/done/
           retention-days: 1
 
+      - name: Leave, then join again with a fresh code
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source .github/scripts/team-net.sh
+          cd "$RUNNER_TEMP"
+          # leave asks this PC's running agent, which tells Linux over its own link.
+          timeout 60 "$TEAM" leave | tee leave.txt
+          grep -q '^Told 1 of 1 members' leave.txt || { echo "::error::leave did not reach Linux"; exit 1; }
+          # It was the only team, so the agent stops by itself.
+          pid=$(cat run.pid)
+          for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then echo "::error::run is still going after leaving its last team"; exit 1; fi
+          fetch_artifact "$REINVITE_ARTIFACT" reinvite 15
+          openssl pkeyutl -decrypt -inkey private.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in reinvite/aes.key.enc -out aes.key
+          code=$(openssl enc -d -aes-256-cbc -pbkdf2 -pass file:aes.key -in reinvite/code.enc)
+          rm aes.key
+          echo "::add-mask::$code"
+          printf '%s\n' "$code" | timeout 90 "$TEAM" join win
+          "$TEAM" run < /dev/null > run2.out 2> run2.err &
+          echo $! > run.pid
+          wait_for run2.out '^online: linux$' 90 "Linux showing as online again"
+          expect_members linux win
+          mkdir -p back && echo ok > back/back.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.BACK_ARTIFACT }}
+          path: ${{ runner.temp }}/back/
+          retention-days: 1
+
       - name: Get removed
         run: |
           source .github/scripts/team-net.sh
           cd "$RUNNER_TEMP"
-          wait_for run.err 'was removed from team ci-team' 180 "Windows hearing of its removal"
+          wait_for run2.err 'was removed from team ci-team' 180 "Windows hearing of its removal"
           # With no team left, run ends by itself.
           pid=$(cat run.pid)
           for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
@@ -293,7 +360,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/failed"
           cd "$RUNNER_TEMP"
           echo windows > failed/failed.txt
-          cp run.out run.err logs/ 2>/dev/null || true
+          cp run.out run.err run2.out run2.err leave.txt logs/ 2>/dev/null || true
           (cd "$POTFRAME_HOME" && find . -type f -name team.json -exec cp --parents {} "$RUNNER_TEMP/logs/" \;) 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()

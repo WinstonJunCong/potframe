@@ -1,5 +1,5 @@
 //! potframe-team: the data side of a team. Who is in it, invite codes, and the
-//! files kept on this PC. Networking lives in `main.rs`.
+//! files kept on this PC. Networking and the agent live in the program (`main.rs`).
 //!
 //! Behaviour: openspec/changes/add-team-invites/specs/team-membership/spec.md
 
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub mod folder;
 #[cfg(windows)]
 pub mod win;
+pub mod wire;
 
 pub const INVITE_SECS: u64 = 15 * 60;
 pub const CODE_PREFIX: &str = "pf1-";
@@ -252,29 +253,59 @@ impl Invite {
     }
 }
 
-/// The invite a running PC is willing to accept. Kept only in memory, so
-/// stopping `run` cancels it.
-#[derive(Debug)]
+/// An invite this PC is willing to accept. Kept only in memory, so stopping `run` cancels it.
+#[derive(Clone, Debug)]
 pub struct Pending {
     pub secret: String,
     pub expires: u64,
 }
 
-/// Check a joiner's secret. On success the invite is used up (single use).
-/// `now` is passed in so tests can control the clock.
-pub fn check_invite(pending: &mut Option<Pending>, given: &str, now: u64) -> Result<(), String> {
-    let Some(p) = pending.as_ref() else {
-        return Err("this invite was already used".to_string());
-    };
-    if p.secret != given {
-        return Err("that is not a valid invite code".to_string());
+/// The open invites of a running agent: at most one per team, a new one replacing the old.
+/// A used secret is remembered until it would have expired, so a second try is told it was
+/// already used; a wrong secret uses up nothing.
+#[derive(Debug, Default)]
+pub struct Invites {
+    open: Vec<(String, Pending)>,
+    used: Vec<Pending>,
+}
+
+impl Invites {
+    pub fn open(&mut self, team: &str, pending: Pending) {
+        self.open.retain(|(t, _)| t != team);
+        self.open.push((team.to_string(), pending));
     }
-    if now > p.expires {
-        *pending = None;
-        return Err("this invite code expired".to_string());
+
+    /// Which team a joiner's secret is for. Changes nothing: `use_up` does, once the join is saved.
+    /// `now` is passed in so tests can control the clock.
+    pub fn check(&mut self, given: &str, now: u64) -> Result<String, String> {
+        self.open
+            .retain(|(_, p)| now <= p.expires || p.secret == given);
+        self.used.retain(|p| now <= p.expires);
+        if let Some((team, p)) = self.open.iter().find(|(_, p)| p.secret == given) {
+            if now > p.expires {
+                let team = team.clone();
+                self.open.retain(|(t, _)| *t != team);
+                return Err("this invite code expired".to_string());
+            }
+            return Ok(team.clone());
+        }
+        if self.used.iter().any(|p| p.secret == given) {
+            return Err("this invite was already used".to_string());
+        }
+        Err("that is not a valid invite code".to_string())
     }
-    *pending = None;
-    Ok(())
+
+    pub fn use_up(&mut self, given: &str) {
+        if let Some(i) = self.open.iter().position(|(_, p)| p.secret == given) {
+            let (_, p) = self.open.remove(i);
+            self.used.push(p);
+        }
+    }
+
+    /// Forget the open invite of a team this PC is no longer in.
+    pub fn close(&mut self, team: &str) {
+        self.open.retain(|(t, _)| t != team);
+    }
 }
 
 pub fn now() -> u64 {
@@ -292,9 +323,8 @@ pub fn random_hex(bytes: usize) -> String {
 
 // ---- files kept on this PC ----
 
-/// Make the folder and everything in it readable by this user only. Every command runs this
-/// before it reads or writes anything in the folder; it fails rather than carry on with an
-/// open key.
+/// Make the folder and everything in it readable by this user only. Only the program that
+/// holds the lock runs this; before the lock, `folder::secure_top` looks at the top folder alone.
 pub fn secure_tree(dir: &Path) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot make {} private: {e}", dir.display());
     folder::make_private_dir(dir).map_err(err)?;
@@ -388,6 +418,12 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
 /// `path`, and on Linux force the folder to disk too. Each save has its own temporary name, so
 /// two programs saving at once (an older potframe-team uses `team.json.tmp`) never mix.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_meta(path, bytes).map(drop)
+}
+
+/// `write_atomic`, giving back the new file's metadata as it was written (a rename keeps it),
+/// so nothing another program writes right after the rename is taken for ours.
+fn write_atomic_meta(path: &Path, bytes: &[u8]) -> std::io::Result<fs::Metadata> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -396,11 +432,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = create_private(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        let meta = f.metadata()?;
         drop(f);
         rename_over(&tmp, path)?;
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(meta)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -438,8 +475,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// How a save's temporary file name ends. Nothing reads such a file: a crash leaves the real
-/// file as it was, and a leftover is harmless.
+/// How a save's temporary file name ends; leftovers from a crash are deleted by `clean_temp`.
 pub const TMP_SUFFIX: &str = ".pftmp";
 
 /// Antivirus and the search indexer briefly hold new files open on Windows, which refuses the
@@ -457,6 +493,31 @@ fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Delete temporary files left by saves that a crash interrupted (ours, and an older
+/// program's `team.json.tmp`). Only the lock holder runs this, so no save is in progress.
+pub fn clean_temp(root: &Path) {
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(root.join("teams")) {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
+            }
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = name.starts_with('.') && name.ends_with(TMP_SUFFIX);
+            if (ours || name == "team.json.tmp") && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 pub fn load_team(dir: &Path) -> Result<Option<Team>, String> {
     let path = dir.join("team.json");
     match fs::read(&path) {
@@ -468,26 +529,49 @@ pub fn load_team(dir: &Path) -> Result<Option<Team>, String> {
     }
 }
 
-/// Save the team of a running program. Another program (`remove`) may have written a
-/// removal to the file since we last looked; take it in first so saving never undoes it.
-/// shortcut: a write that lands between the read and the rename here can still be lost; use a lock file if that shows up.
-pub fn save_merged(dir: &Path, team: &mut Team) -> Result<(), String> {
-    if let Some(saved) = load_team(dir)? {
-        team.merge_removed(&saved.removed);
-    }
-    save_team(dir, team)
+/// Take in what another program wrote to a team file: its members and removals, merged as a
+/// list swap would, except that no member's address is taken from a file. True if `team` changed.
+pub fn merge_saved(team: &mut Team, saved: &Team) -> bool {
+    // A sender that is nobody in the team: the merge then never changes a known address.
+    let nobody = SecretKey::from_bytes(&[0u8; 32]).public();
+    // Removals first, so a member removed in the file is not counted back in.
+    team.merge_removed(&saved.removed) | team.merge(&nobody, &saved.members)
 }
 
 /// Save a team (making its folder, private, when it is new).
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
+    save_team_stamped(dir, team).map(drop)
+}
+
+/// `save_team`, giving back the saved file's stamp (see `file_stamp`).
+pub fn save_team_stamped(dir: &Path, team: &Team) -> Result<Option<(SystemTime, u64)>, String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
     folder::make_private_dir(dir).map_err(err)?;
     let json = serde_json::to_vec_pretty(team).expect("a team always serializes");
-    write_atomic(&dir.join("team.json"), &json).map_err(err)
+    let m = write_atomic_meta(&dir.join("team.json"), &json).map_err(err)?;
+    Ok(m.modified().ok().map(|t| (t, m.len())))
 }
 
-/// A warning on standard error. A closed window or pipe is ignored: a running program must not
-/// stop because nobody reads its warnings.
+/// The modified time and size of a team file, to notice a write by another program.
+pub fn file_stamp(dir: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::metadata(dir.join("team.json")).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// A setting that exists only for tests (`POTFRAME_WAIT_SECS`, `POTFRAME_SYNC_SECS`,
+/// `POTFRAME_TEST_HOLD_WRITER`, `POTFRAME_TEST_ALLOW_ELEVATED`). Read only in debug builds or
+/// with the `test-hooks` feature: a release build ignores them, so nothing can turn off the
+/// administrator check or stall the agent by putting them in the user's environment.
+pub fn test_setting(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) || cfg!(feature = "test-hooks") {
+        std::env::var(name).ok()
+    } else {
+        None
+    }
+}
+
+/// Something other than the agent's own window should not stop it: write a warning to
+/// standard error and ignore a closed window or pipe.
 pub fn warn(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{line}");
@@ -531,10 +615,8 @@ pub fn short_id(id: &str) -> &str {
     id.char_indices().nth(6).map_or(id, |(end, _)| &id[..end])
 }
 
-/// Every team on this PC, by folder name. Old single-team data is moved first; warnings about
-/// skipped folders go to standard error.
+/// Every team on this PC, by folder name. Warnings about skipped folders go to standard error.
 pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
-    migrate_old_layout(root)?;
     let teams = root.join("teams");
     let Ok(entries) = fs::read_dir(&teams) else {
         return Ok(vec![]);
@@ -578,6 +660,7 @@ pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
 
 /// An older program kept one team in `root/team.json`. Move it to its team folder once
 /// (a rename, so it is all or nothing); the key stays where it is. Nothing to do afterwards.
+/// Only the lock holder runs this.
 pub fn migrate_old_layout(root: &Path) -> Result<(), String> {
     let old = root.join("team.json");
     if !old.exists() {
@@ -652,11 +735,16 @@ mod tests {
         }
     }
 
-    fn pending(expires: u64) -> Option<Pending> {
-        Some(Pending {
-            secret: "s3cret".into(),
-            expires,
-        })
+    fn invites(expires: u64) -> Invites {
+        let mut i = Invites::default();
+        i.open(
+            "team1",
+            Pending {
+                secret: "s3cret".into(),
+                expires,
+            },
+        );
+        i
     }
 
     #[test]
@@ -739,35 +827,54 @@ mod tests {
     }
 
     #[test]
-    fn fresh_code_works_once() {
-        let mut p = pending(1000);
-        assert_eq!(check_invite(&mut p, "s3cret", 500), Ok(()));
+    fn fresh_code_works_once_and_stays_used_until_it_would_expire() {
+        let mut i = invites(1000);
+        assert_eq!(i.check("s3cret", 500), Ok("team1".into()));
+        i.use_up("s3cret");
+        assert!(i.check("s3cret", 500).unwrap_err().contains("already used"));
+        assert!(i.check("s3cret", 999).unwrap_err().contains("already used"));
+        assert!(i.check("s3cret", 1001).unwrap_err().contains("not a valid"));
+    }
+
+    #[test]
+    fn a_checked_code_is_not_used_up_until_the_join_is_saved() {
+        let mut i = invites(1000);
+        assert!(i.check("s3cret", 500).is_ok());
         assert!(
-            check_invite(&mut p, "s3cret", 500)
-                .unwrap_err()
-                .contains("already used")
+            i.check("s3cret", 500).is_ok(),
+            "a failed save keeps the code"
         );
     }
 
     #[test]
     fn expired_code_is_refused() {
-        let mut p = pending(1000);
-        assert!(
-            check_invite(&mut p, "s3cret", 1001)
-                .unwrap_err()
-                .contains("expired")
-        );
+        let mut i = invites(1000);
+        assert!(i.check("s3cret", 1001).unwrap_err().contains("expired"));
     }
 
     #[test]
     fn wrong_secret_is_refused_and_does_not_use_up_the_invite() {
-        let mut p = pending(1000);
-        assert!(
-            check_invite(&mut p, "nope", 500)
-                .unwrap_err()
-                .contains("not a valid")
-        );
-        assert_eq!(check_invite(&mut p, "s3cret", 500), Ok(()));
+        let mut i = invites(1000);
+        assert!(i.check("nope", 500).unwrap_err().contains("not a valid"));
+        assert_eq!(i.check("s3cret", 500), Ok("team1".into()));
+    }
+
+    #[test]
+    fn one_open_invite_per_team_and_joins_are_matched_by_secret() {
+        let mut i = invites(1000);
+        let p = |s: &str| Pending {
+            secret: s.into(),
+            expires: 1000,
+        };
+        i.open("team2", p("other"));
+        assert_eq!(i.check("other", 1), Ok("team2".into()));
+        assert_eq!(i.check("s3cret", 1), Ok("team1".into()));
+        // A new invite for team1 replaces the old one.
+        i.open("team1", p("newer"));
+        assert!(i.check("s3cret", 1).unwrap_err().contains("not a valid"));
+        assert_eq!(i.check("newer", 1), Ok("team1".into()));
+        i.close("team1");
+        assert!(i.check("newer", 1).is_err());
     }
 
     #[test]
@@ -953,18 +1060,21 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_running_team_does_not_undo_a_removal_written_by_another_program() {
-        let dir = tempdir().unwrap();
-        let (mut running, a, b, _) = team_of_three();
-        save_team(dir.path(), &running).unwrap();
-        // the `remove` program writes the removal to the file...
-        let mut on_disk = load_team(dir.path()).unwrap().unwrap();
+    fn a_file_written_by_another_program_is_merged_without_taking_addresses() {
+        let (mut running, a, b, c) = team_of_three();
+        // An older program removed bob, added dave and wrote a new address for carol.
+        let mut on_disk = running.clone();
         on_disk.remove("bob", &a, 100).unwrap();
-        save_team(dir.path(), &on_disk).unwrap();
-        // ...then the running program saves its own older view
-        save_merged(dir.path(), &mut running).unwrap();
-        assert!(!load_team(dir.path()).unwrap().unwrap().is_member(&b));
-        assert!(!running.is_member(&b));
+        let d = id();
+        on_disk.add_joined("dave".into(), EndpointAddr::new(d), 100);
+        on_disk.members[2].addr = EndpointAddr::new(c).with_ip_addr("10.0.0.9:1".parse().unwrap());
+        assert!(merge_saved(&mut running, &on_disk));
+        assert!(!running.is_member(&b) && running.is_member(&d));
+        assert_eq!(running.addr_of(&c).unwrap().ip_addrs().count(), 0);
+        assert!(
+            !merge_saved(&mut running, &on_disk),
+            "nothing new the second time"
+        );
     }
 
     #[test]
@@ -983,6 +1093,9 @@ mod tests {
         fs::write(dir.path().join("team.json.tmp"), b"{ half").unwrap();
         fs::write(dir.path().join(format!(".team.json.ab{TMP_SUFFIX}")), b"").unwrap();
         assert_eq!(load_team(dir.path()).unwrap().unwrap().id, team.id);
+        save_team(dir.path(), &team).unwrap();
+        clean_temp(dir.path());
+        assert_eq!(names(), ["team.json"]);
     }
 
     #[cfg(unix)]
@@ -997,7 +1110,7 @@ mod tests {
         assert_eq!(mode(&home), 0o700);
         assert_eq!(mode(&home.join("key")), 0o600);
         assert_eq!(mode(&home.join("team.json")), 0o600);
-        // someone loosens them; the next command's walk puts it right
+        // someone loosens them; the lock holder's walk puts it right
         fs::set_permissions(home.join("key"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
         secure_tree(&home).unwrap();
@@ -1020,12 +1133,16 @@ mod tests {
             assert_eq!(mode(p), 0o700, "{}", p.display());
         }
         assert_eq!(mode(&folder.join("team.json")), 0o600);
-        // loosened by hand, fixed by the next command's walk
+        // loosened by hand, fixed by the lock holder's walk
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(folder.join("team.json"), fs::Permissions::from_mode(0o644)).unwrap();
         secure_tree(&home).unwrap();
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&folder.join("team.json")), 0o600);
+        // Only the top folder: what is inside is not touched.
+        fs::set_permissions(folder.join("team.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        folder::secure_top(&home).unwrap();
+        assert_eq!(mode(&folder.join("team.json")), 0o644);
     }
 
     #[test]
@@ -1107,12 +1224,14 @@ mod tests {
             serde_json::to_vec(&team).unwrap(),
         )
         .unwrap();
+        migrate_old_layout(dir.path()).unwrap();
         let found = list_teams(dir.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].team.id, team.id);
         assert!(!dir.path().join("team.json").exists());
         assert_eq!(fs::read(dir.path().join("key")).unwrap(), key);
         // A second start finds nothing to move.
+        migrate_old_layout(dir.path()).unwrap();
         assert_eq!(list_teams(dir.path()).unwrap().len(), 1);
     }
 
