@@ -1,8 +1,9 @@
-//! Windows calls: who this program runs as, folder access lists, the system's folders, and
-//! the drive type. "This user" is always the token user's security id
+//! Windows calls: who this program runs as, folder and pipe access lists, elevation, the
+//! system's folders, and the drive type. "This user" is always the token user's security id
 //! (SID), never a user name from the environment.
 //!
-//! Behaviour: openspec/changes/add-team-agent/design.md ("Who this user is", "Folder privacy")
+//! Behaviour: openspec/changes/add-team-agent/design.md ("Who this user is", "Folder privacy",
+//! "The local channel")
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
@@ -19,8 +20,8 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
     GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SetFileSecurityW, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -97,6 +98,14 @@ pub fn token_user_sid() -> io::Result<String> {
     unsafe { LocalFree(s.cast()) };
     sid.into_string()
         .map_err(|_| io::Error::other("the account's SID is not text"))
+}
+
+/// Started from an elevated (administrator) window. An error when Windows cannot say, so the
+/// caller can refuse rather than guess.
+pub fn is_elevated() -> io::Result<bool> {
+    let buf = Token::open()?.info(TokenElevation)?;
+    // SAFETY: GetTokenInformation(TokenElevation) filled buf with a TOKEN_ELEVATION.
+    Ok(unsafe { (*(buf.as_ptr() as *const TOKEN_ELEVATION)).TokenIsElevated != 0 })
 }
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -321,9 +330,55 @@ fn inherit_only(dir: &Path, who: &str, inherit: &Descriptor, depth: u32) -> io::
     Ok(())
 }
 
+/// Security for the agent's named pipe: only the token user's SID, nothing for Everyone or
+/// anonymous, and a handle no child process inherits.
+pub struct PipeSecurity {
+    sd: Descriptor,
+    attrs: SECURITY_ATTRIBUTES,
+}
+
+impl PipeSecurity {
+    pub fn new() -> io::Result<PipeSecurity> {
+        let sid = token_user_sid()?;
+        let sd = Descriptor::from_sddl(&format!("D:P(A;;FA;;;{sid})"))?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        Ok(PipeSecurity { sd, attrs })
+    }
+
+    /// For `ServerOptions::create_with_security_attributes_raw`. Valid while `self` lives.
+    pub fn as_ptr(&mut self) -> *mut c_void {
+        (&mut self.attrs as *mut SECURITY_ATTRIBUTES).cast()
+    }
+
+    pub fn inherits(&self) -> bool {
+        self.attrs.bInheritHandle != 0
+    }
+
+    pub fn sddl(&self) -> io::Result<String> {
+        self.sd.to_sddl()
+    }
+}
+
+// SAFETY: the descriptor is only read after it is made, and it is owned by this value.
+unsafe impl Send for PipeSecurity {}
+unsafe impl Sync for PipeSecurity {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_security_is_not_inherited_and_names_only_this_user() {
+        let sid = token_user_sid().unwrap();
+        let sec = PipeSecurity::new().unwrap();
+        assert!(!sec.inherits());
+        let wanted = normalized_sddl(&format!("D:P(A;;FA;;;{sid})")).unwrap();
+        assert_eq!(sec.sddl().unwrap(), wanted);
+    }
 
     #[test]
     fn locked_folder_is_recognised_and_others_are_not() {

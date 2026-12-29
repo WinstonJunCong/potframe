@@ -92,7 +92,7 @@ On Windows the data folder and the agent's pipe SHALL grant access only to the a
 - **THEN** its owner and only entry is the account running the program, read back by its security id
 
 ### Requirement: The agent proves who it is
-Each time it starts, the agent SHALL make a random token, keep it in `agent.json` in the private data folder, and send it first on every connection. A command SHALL send nothing to a channel whose token differs from `agent.json`, and SHALL put the token in its request. The agent SHALL refuse any request without the right token.
+Each time it starts, the agent SHALL make two random tokens, its own and a client token, and keep both in `agent.json` in the private data folder. It SHALL send its own token first on every connection. A command SHALL send nothing to a channel whose token differs from `agent.json`, and SHALL put the client token in its request. The agent SHALL refuse any request without the right client token, including one that only sends back the agent's own token.
 
 #### Scenario: Pipe name taken by someone else
 - **WHEN** a leftover `agent.json` names a pipe that another process now serves
@@ -191,7 +191,7 @@ Every request SHALL carry a protocol number and the program version. The agent S
 - **THEN** the command says it is older than the agent and to use the newer program, and nothing changes
 
 ### Requirement: Stable message frame
-A client SHALL ignore answer lines it does not know. The token line and the parts of a message that carry the token, the protocol number, the version, an error and the exit code SHALL stay the same in every later version.
+A client SHALL ignore answer lines it does not know. The token line and the parts of a message that carry the token, the protocol number, the version, the command, output, an error, the busy mark, the exit code and the stopping mark SHALL stay the same in every later version. A stopping mark SHALL mean that the agent did nothing and the command goes back to waiting.
 
 #### Scenario: Added command
 - **WHEN** a newer agent that only added commands is running and an older `members` asks it

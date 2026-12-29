@@ -55,3 +55,16 @@ expect_members() {
     printf '%s\n' "$current" | grep -q "^  $n  " || { echo "::error::$n is not a current member"; return 1; }
   done
 }
+
+# wait_members <text> <seconds>: wait until `members` on this PC shows <text>.
+wait_members() {
+  local deadline=$((SECONDS + $2))
+  until timeout 30 "$TEAM" members | grep -qF -- "$1"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      timeout 30 "$TEAM" members || true
+      echo "::error::members did not show $1 within $2 seconds"
+      return 1
+    fi
+    sleep 2
+  done
+}
