@@ -1,9 +1,9 @@
 //! The data folder itself: where it is, that it is private and this user's, that it sits on
-//! this PC's own disk, and the one-time Windows move.
+//! this PC's own disk, the lock that decides who writes, and the one-time Windows move.
 //!
 //! Behaviour: openspec/changes/add-team-agent/specs/team-agent/spec.md
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +46,15 @@ fn system_dir() -> Option<PathBuf> {
             .filter(|h| h.is_absolute())
             .map(|h| h.join(".local/share/potframe")),
     }
+}
+
+/// Make the data folder and only the folder itself private: no file inside is touched, and
+/// nothing changes when it already is. Runs before the lock, so a command that only asks
+/// the agent changes nothing in the folder.
+pub fn secure_top(dir: &Path) -> Result<(), String> {
+    let err = |e: io::Error| format!("cannot make {} private: {e}", dir.display());
+    make_private_dir(dir).map_err(err)?;
+    crate::lock_down(dir, false).map_err(err)
 }
 
 /// `mkdir -p`, and on Linux a new folder is 0700 from the start.
@@ -99,7 +108,7 @@ pub fn disk_warning(dir: &Path) -> Option<String> {
             dir.display()
         ),
         Place::WindowsDisk => format!(
-            "warning: the data folder {} is on the Windows disk. A Windows copy of potframe-team could use the same folder at the same time; keep it inside WSL, for example in ~/.local/share/potframe.",
+            "warning: the data folder {} is on the Windows disk. A Windows copy of potframe-team could use the same folder at the same time without seeing this one's lock; keep it inside WSL, for example in ~/.local/share/potframe.",
             dir.display()
         ),
     })
@@ -236,10 +245,95 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ---- the lock ----
+
+pub const LOCK_FILE: &str = "agent.lock";
+
+/// An exclusive lock on `agent.lock`, held while this value lives (and by nobody else: the
+/// handle is not passed on to child processes). The file is never deleted or replaced.
+#[derive(Debug)]
+pub struct Lock {
+    // Held, not read: closing it releases the lock.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file: File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+impl Lock {
+    /// Take the lock if nobody holds it. `Ok(None)` means another program has it.
+    pub fn try_take(root: &Path) -> io::Result<Option<Lock>> {
+        let path = root.join(LOCK_FILE);
+        // A file deleted and made again between our open and our lock is a different file:
+        // start over until the one we locked is the one at the path.
+        for _ in 0..5 {
+            let file = open_lock_file(&path)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+            let lock = Lock {
+                file,
+                #[cfg(unix)]
+                path: path.clone(),
+            };
+            if lock.still_at_path() {
+                return Ok(Some(lock));
+            }
+        }
+        Err(io::Error::other(format!(
+            "{} keeps being replaced",
+            path.display()
+        )))
+    }
+
+    /// The file we hold is still the one at `agent.lock` (Linux: someone may delete it and
+    /// make a new one; Windows: it cannot be deleted while it is open).
+    pub fn still_at_path(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (self.file.metadata(), fs::metadata(&self.path)) {
+                (Ok(held), Ok(now)) => held.dev() == now.dev() && held.ino() == now.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        true
+    }
+}
+
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+// No delete sharing: nobody can delete or rename the file while a program has it open.
+#[cfg(windows)]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+}
+
 // ---- the one-time move from the roaming %APPDATA% folder (Windows) ----
 
 /// Move the data from the old roaming folder `old` into `new`, which this program already
-/// made private. Teams first, the key last, each through a temporary
+/// made private and holds the lock of. Teams first, the key last, each through a temporary
 /// file forced to disk, so a key in `new` means the move finished; a crash anywhere is
 /// finished on the next start. Returns what to tell the user. The paths are passed in so
 /// tests can use temporary folders; only Windows calls it for real.
@@ -415,6 +509,36 @@ mod tests {
         assert!(owner_ok(1000, 1000, dir).is_ok());
         let err = owner_ok(1000, 0, dir).unwrap_err();
         assert!(err.contains("belongs to another user"), "{err}");
+    }
+
+    #[test]
+    fn the_lock_is_held_once_and_its_file_stays() {
+        let dir = tempdir().unwrap();
+        let first = Lock::try_take(dir.path()).unwrap().expect("free");
+        assert!(Lock::try_take(dir.path()).unwrap().is_none());
+        drop(first);
+        assert!(dir.path().join(LOCK_FILE).exists());
+        assert!(Lock::try_take(dir.path()).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_not_passed_on_to_child_processes() {
+        use std::os::fd::AsRawFd;
+        let dir = tempdir().unwrap();
+        let held = Lock::try_take(dir.path()).unwrap().unwrap();
+        // SAFETY: F_GETFD only reads the flags of a descriptor we own.
+        let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_deleted_and_made_again_is_noticed() {
+        let dir = tempdir().unwrap();
+        let held = Lock::try_take(dir.path()).unwrap().unwrap();
+        fs::remove_file(dir.path().join(LOCK_FILE)).unwrap();
+        assert!(!held.still_at_path());
     }
 
     fn old_folder(old: &Path) {
