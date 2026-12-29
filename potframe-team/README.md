@@ -33,7 +33,7 @@ potframe-team members --team studio   # with several teams: say which one (also 
 
 ## Your files
 
-Everything lives in one folder: `%APPDATA%\potframe` on Windows, `~/.local/share/potframe` on Linux (`$XDG_DATA_HOME/potframe` if that is set; `POTFRAME_HOME` overrides both).
+Everything lives in one folder: `%LOCALAPPDATA%\potframe` on Windows, `~/.local/share/potframe` on Linux (`$XDG_DATA_HOME/potframe` if that is set; `POTFRAME_HOME` overrides both).
 
 ```
 potframe/
@@ -44,7 +44,10 @@ potframe/
 
 - `key` is this PC's secret key, its identity in the team. **Never share it or copy it to another PC**: whoever has it can pretend to be this PC. Each PC makes its own.
 - `teams/<name>/team.json` is one team: its name, the members and who left or was removed. It has no secrets. If two teams have the same name, the second folder ends in `-` and the first 6 characters of its id. A team file from an older program (`team.json` directly in the folder) is moved into its team folder the first time the new program starts; the key stays.
-- Only your own account can read the folder, every team folder and their files (Linux: `0700` and `0600`; Windows: only your user is in the folder's access list). The program sets this every time it starts and refuses to carry on if it cannot.
+- Only your own account can read the folder, every team folder and their files (Linux: `0700` and `0600`; Windows: your account is the owner and the only entry in the folder's access list). Every command puts this right when it starts, changing only what is wrong, and refuses to carry on if it cannot. On Linux a command refuses to run on a data folder that belongs to another account (for example with `sudo`).
+- **Keep the data folder on this PC's own disk.** Do not put it in OneDrive, Dropbox, Google Drive or on a network drive: two PCs using one folder would run with the same key and overwrite each other's team files. `run`, `create` and `join` warn if the folder is on a network drive (or, under WSL, on the Windows disk). Your scenes, textures and renders can be anywhere, a shared project drive included; this is only about PotFrame's own folder.
+- Saves never leave a half-written file: each one goes to a temporary file of its own that is forced to disk and then renamed over the old one.
+- **Windows, moved folder:** this version keeps the folder in `%LOCALAPPDATA%`, which Windows never copies between PCs (`%APPDATA%` is copied on school and office PCs with roaming profiles, which would put the same key on several PCs). The first start moves your teams and key from `%APPDATA%\potframe` once, the key last, and says so; `moved.txt` with the computer's name stays behind in the old folder. A second PC with the same roaming login that finds another computer's `moved.txt` moves nothing and needs fresh invite codes. If the move note says your account has a roaming profile, any other PC that used it may still hold a copy of the key: on that PC, move its `%LOCALAPPDATA%\potframe` aside and join the teams again with fresh codes. Going back to an older version: copy the folder back to `%APPDATA%\potframe` by hand. Stop `run` before the first start of this version, so an older `run` is not still writing to the old folder.
 - Only folders in `teams/` are teams; other files there (like `desktop.ini`) are ignored. If one team file is damaged, commands print a warning naming it and carry on with the other teams; the damaged file is left as it is, and a new team with that name gets its own folder. A team folder that is a link is skipped with a warning.
 - To leave a team, run `potframe-team leave` (see below). Deleting a team folder also gets rid of this PC there, but nobody is told, so the others keep showing it as a member.
 

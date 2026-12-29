@@ -120,8 +120,10 @@ fn take_team<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, Option<&'a str>), Bo
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let root = data_dir();
-    let result = dispatch(&root, &args).await;
+    let result = match prepare(args.first().copied()) {
+        Ok(root) => dispatch(&root, &args).await,
+        Err(e) => Err(e.into()),
+    };
     if let Err(e) = result {
         if let Some(u) = e.downcast_ref::<Usage>() {
             eprintln!("{u}");
@@ -130,6 +132,51 @@ async fn main() {
         eprintln!("error: {e}");
         process::exit(1);
     }
+}
+
+/// Find the data folder and get it ready before any command reads or writes in it: this user's,
+/// private, warned about when it is not on this PC's own disk, and on Windows moved once out of
+/// the roaming folder.
+fn prepare(cmd: Option<&str>) -> Result<PathBuf, String> {
+    let root = folder::data_dir()?;
+    let known = [
+        "create", "join", "teams", "members", "remove", "leave", "run",
+    ];
+    if !cmd.is_some_and(|c| known.contains(&c)) {
+        return Ok(root); // usage errors need no folder
+    }
+    #[cfg(unix)]
+    folder::check_owner(&root)?;
+    secure_tree(&root)?;
+    if matches!(cmd, Some("run" | "create" | "join"))
+        && let Some(warning) = folder::disk_warning(&root)
+    {
+        warn(&warning);
+    }
+    #[cfg(windows)]
+    move_roaming_folder(&root)?;
+    Ok(root)
+}
+
+/// Windows keeps `%APPDATA%` in a roaming profile, which can copy this PC's key to another PC:
+/// move an older version's folder from there to `%LOCALAPPDATA%` once.
+#[cfg(windows)]
+fn move_roaming_folder(root: &Path) -> Result<(), String> {
+    if std::env::var_os("POTFRAME_HOME").is_some_and(|h| !h.is_empty()) {
+        return Ok(());
+    }
+    let Some(old) = win::roaming_app_data().map(|d| d.join("potframe")) else {
+        return Ok(());
+    };
+    if old == root {
+        return Ok(());
+    }
+    // Only a label in moved.txt, so another PC with the same roaming login can tell it apart.
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
+    for note in folder::move_old_folder(&old, root, &computer, win::is_roaming_profile())? {
+        warn(&note);
+    }
+    Ok(())
 }
 
 async fn dispatch(root: &Path, args: &[&str]) -> Result<(), Boxed> {

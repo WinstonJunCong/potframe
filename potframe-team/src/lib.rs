@@ -11,6 +11,10 @@ use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
+pub mod folder;
+#[cfg(windows)]
+pub mod win;
+
 pub const INVITE_SECS: u64 = 15 * 60;
 pub const CODE_PREFIX: &str = "pf1-";
 
@@ -288,111 +292,127 @@ pub fn random_hex(bytes: usize) -> String {
 
 // ---- files kept on this PC ----
 
-/// Where this PC keeps its key and team file.
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("POTFRAME_HOME") {
-        return PathBuf::from(dir);
-    }
-    if cfg!(windows) {
-        return PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("potframe");
-    }
-    match std::env::var_os("XDG_DATA_HOME") {
-        Some(x) => PathBuf::from(x).join("potframe"),
-        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".local/share/potframe"),
-    }
-}
-
-/// Make the folder and what is in it readable by this user only. Called before
-/// any file is read or written; it fails rather than carry on with an open key.
-pub fn secure_dir(dir: &Path) -> Result<(), String> {
+/// Make the folder and everything in it readable by this user only. Every command runs this
+/// before it reads or writes anything in the folder; it fails rather than carry on with an
+/// open key.
+pub fn secure_tree(dir: &Path) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot make {} private: {e}", dir.display());
-    fs::create_dir_all(dir).map_err(err)?;
-    lock_down(dir).map_err(err)
+    folder::make_private_dir(dir).map_err(err)?;
+    lock_down(dir, true).map_err(err)
 }
 
+/// Linux: folders 0700, files 0600, fixing anything made too open by hand. Nothing is changed
+/// that is already right, so a look at a private folder leaves every file as it was.
+/// `deep`: also the folders and files inside (`teams/`, each team folder, their files).
 #[cfg(unix)]
-fn lock_down(dir: &Path) -> std::io::Result<()> {
+pub fn lock_down(dir: &Path, deep: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    // Folders (the data folder, `teams` and each team's folder) 0700, files in them 0600.
-    // Things made too open by hand are fixed here; new files are made private on creation.
     fn walk(path: &Path, depth: u32) -> std::io::Result<()> {
-        let set = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        if path.is_dir() {
-            set(0o700)?;
-            if depth > 0 {
-                for entry in fs::read_dir(path)? {
-                    walk(&entry?.path(), depth - 1)?;
-                }
-            }
-            Ok(())
+        // Links are never followed out of the folder.
+        let meta = fs::symlink_metadata(path)?;
+        let want = if meta.is_dir() {
+            0o700
+        } else if meta.is_file() {
+            0o600
         } else {
-            set(0o600)
+            return Ok(());
+        };
+        if meta.permissions().mode() & 0o777 != want {
+            fs::set_permissions(path, fs::Permissions::from_mode(want))?;
         }
+        if meta.is_dir() && depth > 0 {
+            for entry in fs::read_dir(path)? {
+                walk(&entry?.path(), depth - 1)?;
+            }
+        }
+        Ok(())
     }
-    walk(dir, 3)
+    walk(dir, if deep { 3 } else { 0 })
 }
 
-// Windows: drop the permissions the folder inherits and grant full control to
-// the current user only. New files in it inherit that. icacls ships with Windows.
+/// Windows: owner and a protected access list for this account's SID, which everything inside
+/// inherits; `deep` also puts it on what is already inside.
 #[cfg(windows)]
-fn lock_down(dir: &Path) -> std::io::Result<()> {
-    let user = std::env::var("USERNAME").map_err(std::io::Error::other)?;
-    let status = std::process::Command::new("icacls")
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{user}:(OI)(CI)F"))
-        .output()?;
-    if status.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            String::from_utf8_lossy(&status.stdout).into_owned(),
-        ))
-    }
+pub fn lock_down(dir: &Path, deep: bool) -> std::io::Result<()> {
+    win::lock_down(dir, deep)
 }
 
 /// This PC's own key: read it, or make it the first time. It never leaves the PC.
 pub fn load_or_create_key(dir: &Path) -> Result<SecretKey, String> {
     let path = dir.join("key");
     let err = |e: std::io::Error| format!("key file {}: {e}", path.display());
-    secure_dir(dir)?;
-    if path.exists() {
-        let bytes: [u8; 32] = fs::read(&path)
-            .map_err(err)?
-            .try_into()
-            .map_err(|_| format!("key file {} is damaged", path.display()))?;
-        return Ok(SecretKey::from_bytes(&bytes));
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let bytes: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| format!("key file {} is damaged", path.display()))?;
+            return Ok(SecretKey::from_bytes(&bytes));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
     }
+    folder::make_private_dir(dir).map_err(err)?;
     let key = SecretKey::generate();
-    write_private(&path, &key.to_bytes()).map_err(err)?;
+    write_atomic(&path, &key.to_bytes()).map_err(err)?;
     Ok(key)
 }
 
-#[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    // mode 0600: only the owner can read or write the file
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)
+/// A new file that only this user can read: 0600 on Linux; on Windows it inherits the folder's
+/// access list (see `lock_down`).
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
 }
 
-// On Windows the file inherits the folder's user-only permissions (see lock_down).
-#[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    fs::write(path, bytes)
+/// Replace `path` so that a crash or a power cut leaves the old file or the new one, never an
+/// empty or half one: write a temporary file next to it, force it to disk, rename it over
+/// `path`, and on Linux force the folder to disk too. Each save has its own temporary name, so
+/// two programs saving at once (an older potframe-team uses `team.json.tmp`) never mix.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}{TMP_SUFFIX}", random_hex(4)));
+    let result = (|| {
+        let mut f = create_private(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        rename_over(&tmp, path)?;
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// How a save's temporary file name ends. Nothing reads such a file: a crash leaves the real
+/// file as it was, and a leftover is harmless.
+pub const TMP_SUFFIX: &str = ".pftmp";
+
+/// Antivirus and the search indexer briefly hold new files open on Windows, which refuses the
+/// rename (access denied, 5, or a sharing violation, 32): try again a few times.
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            other => return other,
+        }
+    }
 }
 
 pub fn load_team(dir: &Path) -> Result<Option<Team>, String> {
     let path = dir.join("team.json");
-    if dir.exists() {
-        secure_dir(dir)?;
-    }
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -412,22 +432,19 @@ pub fn save_merged(dir: &Path, team: &mut Team) -> Result<(), String> {
     save_team(dir, team)
 }
 
-/// Write to a temporary file and rename it, so a crash never leaves half a file.
+/// Save a team (making its folder, private, when it is new).
 pub fn save_team(dir: &Path, team: &Team) -> Result<(), String> {
     let err = |e: std::io::Error| format!("cannot save team in {}: {e}", dir.display());
-    secure_dir(dir)?;
-    // A team folder sits in `teams/`, which is made on the way and has to be private too.
-    if let Some(teams) = dir
-        .parent()
-        .filter(|p| p.file_name().is_some_and(|n| n == "teams"))
-    {
-        secure_dir(teams)?;
-    }
-    let tmp = dir.join("team.json.tmp");
+    folder::make_private_dir(dir).map_err(err)?;
     let json = serde_json::to_vec_pretty(team).expect("a team always serializes");
-    fs::write(&tmp, json).map_err(err)?;
-    fs::rename(&tmp, dir.join("team.json")).map_err(err)?;
-    secure_dir(dir) // the renamed file is new: make it 0600 too
+    write_atomic(&dir.join("team.json"), &json).map_err(err)
+}
+
+/// A warning on standard error. A closed window or pipe is ignored: a running program must not
+/// stop because nobody reads its warnings.
+pub fn warn(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// A team on this PC: the folder it lives in and what is in its file.
@@ -468,7 +485,8 @@ pub fn short_id(id: &str) -> &str {
     id.char_indices().nth(6).map_or(id, |(end, _)| &id[..end])
 }
 
-/// Every team on this PC, by folder name. Old single-team data is moved first.
+/// Every team on this PC, by folder name. Old single-team data is moved first; warnings about
+/// skipped folders go to standard error.
 pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
     migrate_old_layout(root)?;
     let teams = root.join("teams");
@@ -483,10 +501,10 @@ pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
         };
         // Links are not followed out of the private folder; say so, as a team may hide behind one.
         if kind.is_symlink() {
-            eprintln!(
+            warn(&format!(
                 "warning: skipping {}: a team folder cannot be a link",
                 entry.path().display()
-            );
+            ));
         } else if kind.is_dir() {
             dirs.push(entry.path());
         }
@@ -494,7 +512,6 @@ pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
     dirs.sort();
     let mut found = vec![];
     for dir in dirs {
-        secure_dir(&dir)?; // a folder that cannot be made private still stops everything
         let path = dir.join("team.json");
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -504,10 +521,10 @@ pub fn list_teams(root: &Path) -> Result<Vec<Found>, String> {
         // One damaged team file must not stop the others. It is reported and left as it is.
         match serde_json::from_slice(&bytes) {
             Ok(team) => found.push(Found { dir, team }),
-            Err(e) => eprintln!(
+            Err(e) => warn(&format!(
                 "warning: skipping team file {}, it is damaged: {e}",
                 path.display()
-            ),
+            )),
         }
     }
     Ok(found)
@@ -524,10 +541,10 @@ pub fn migrate_old_layout(root: &Path) -> Result<(), String> {
     let team: Team = serde_json::from_slice(&bytes)
         .map_err(|e| format!("team file {} is damaged: {e}", old.display()))?;
     let dir = folder_for(root, &team.name, &team.id)?;
-    secure_dir(&dir)?;
-    fs::rename(&old, dir.join("team.json"))
-        .map_err(|e| format!("cannot move {} into {}: {e}", old.display(), dir.display()))?;
-    secure_dir(root)
+    let err =
+        |e: std::io::Error| format!("cannot move {} into {}: {e}", old.display(), dir.display());
+    folder::make_private_dir(&dir).map_err(err)?;
+    fs::rename(&old, dir.join("team.json")).map_err(err)
 }
 
 /// Choose one team: by `--team` (a name, or the start of an id), or the only one there is.
@@ -904,6 +921,24 @@ mod tests {
         assert!(!running.is_member(&b));
     }
 
+    #[test]
+    fn a_save_leaves_no_temporary_file_and_a_leftover_one_is_ignored() {
+        let dir = tempdir().unwrap();
+        let team = Team::new("studio", "alice", id());
+        save_team(dir.path(), &team).unwrap();
+        let names = || -> Vec<String> {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(), ["team.json"]);
+        // An interrupted save, by us or by an older program.
+        fs::write(dir.path().join("team.json.tmp"), b"{ half").unwrap();
+        fs::write(dir.path().join(format!(".team.json.ab{TMP_SUFFIX}")), b"").unwrap();
+        assert_eq!(load_team(dir.path()).unwrap().unwrap().id, team.id);
+    }
+
     #[cfg(unix)]
     #[test]
     fn folder_and_files_are_private_and_fixed_when_too_open() {
@@ -916,10 +951,10 @@ mod tests {
         assert_eq!(mode(&home), 0o700);
         assert_eq!(mode(&home.join("key")), 0o600);
         assert_eq!(mode(&home.join("team.json")), 0o600);
-        // someone loosens them; the next load puts it right
+        // someone loosens them; the next command's walk puts it right
         fs::set_permissions(home.join("key"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
-        load_or_create_key(&home).unwrap();
+        secure_tree(&home).unwrap();
         assert_eq!(mode(&home.join("key")), 0o600);
         assert_eq!(mode(&home), 0o700);
     }
@@ -939,12 +974,27 @@ mod tests {
             assert_eq!(mode(p), 0o700, "{}", p.display());
         }
         assert_eq!(mode(&folder.join("team.json")), 0o600);
-        // loosened by hand, fixed by the next look at the teams
+        // loosened by hand, fixed by the next command's walk
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(folder.join("team.json"), fs::Permissions::from_mode(0o644)).unwrap();
-        list_teams(&home).unwrap();
+        secure_tree(&home).unwrap();
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&folder.join("team.json")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_folder_is_looked_at_without_changing_any_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("potframe");
+        load_or_create_key(&home).unwrap();
+        secure_tree(&home).unwrap();
+        let ctime = || fs::metadata(home.join("key")).unwrap().ctime_nsec();
+        let before = (ctime(), fs::metadata(&home).unwrap().ctime_nsec());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        secure_tree(&home).unwrap();
+        assert_eq!(before, (ctime(), fs::metadata(&home).unwrap().ctime_nsec()));
     }
 
     #[test]
@@ -1034,24 +1084,5 @@ mod tests {
         assert!(!team.left_by(&b));
         team.remove("bob", &a, 200).unwrap();
         assert!(!team.is_member(&b) && !team.left_by(&b));
-    }
-
-    // Windows: only the current user (plus accounts Windows always adds) may be in the list.
-    #[cfg(windows)]
-    #[test]
-    fn folder_is_locked_to_the_current_user_on_windows() {
-        let dir = tempdir().unwrap();
-        let home = dir.path().join("potframe");
-        load_or_create_key(&home).unwrap();
-        let out = std::process::Command::new("icacls")
-            .arg(&home)
-            .output()
-            .unwrap();
-        let list = String::from_utf8_lossy(&out.stdout).to_string();
-        assert!(list.contains(&std::env::var("USERNAME").unwrap()), "{list}");
-        assert!(
-            !list.contains("Everyone") && !list.contains("BUILTIN\\Users"),
-            "{list}"
-        );
     }
 }

@@ -746,3 +746,60 @@ fn a_stray_file_or_a_damaged_team_does_not_stop_the_other_teams() {
         "{stderr}"
     );
 }
+
+// ---- the data folder ----
+
+#[test]
+fn a_data_folder_on_the_local_disk_gets_no_warning() {
+    let a = tempfile::tempdir().unwrap();
+    let out = cmd(a.path())
+        .args(["create", "studio", "alice"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("warning"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_as_another_user_on_my_folder_is_refused_before_it_changes_anything() {
+    // Only meaningful as root; CI checks the same with the built program as root (folder-checks.sh).
+    if potframe_team::folder::my_uid() != 0 {
+        return;
+    }
+    let a = tempfile::tempdir().unwrap();
+    std::os::unix::fs::chown(a.path(), Some(65534), None).unwrap();
+    let err = run_err(a.path(), &["members"]);
+    assert!(err.contains("belongs to another user"), "{err}");
+    assert_eq!(std::fs::read_dir(a.path()).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_data_folder_belongs_to_this_account_alone() {
+    let a = tempfile::tempdir().unwrap();
+    let root = a.path().join("pf");
+    run_ok(&root, &["create", "studio", "alice"]);
+    // Read back by security id: owner, protected list, one entry, all this account.
+    let sddl = potframe_team::win::folder_sddl(&root).unwrap();
+    assert!(
+        potframe_team::win::is_locked_to_me(&root).unwrap(),
+        "{sddl}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_data_folder_on_a_network_share_gets_a_warning() {
+    let a = tempfile::tempdir().unwrap();
+    // The same folder, reached through the administrative share of this PC.
+    let local = a.path().join("pf").to_string_lossy().into_owned();
+    let share = format!(r"\\localhost\{}$\{}", &local[..1], &local[3..]);
+    let out = cmd(std::path::Path::new(&share))
+        .args(["create", "studio", "alice"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("is on a network drive"), "{err}");
+}

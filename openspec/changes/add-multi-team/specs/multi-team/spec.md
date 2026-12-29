@@ -72,12 +72,3 @@ A command with a missing or wrong argument SHALL say which command and what is m
 #### Scenario: Join without a name
 - **WHEN** the user types `potframe-team join pf1-abc`
 - **THEN** the message says join needs an invite code and a name, with join's usage line
-
-## MODIFIED Requirements
-
-### Requirement: One team per PC
-A PC SHALL be able to create more than one team and to join more than one team. Creating a team SHALL give it a fresh random id.
-
-#### Scenario: Create a second team
-- **WHEN** a PC that is in team studio runs `create class alice`
-- **THEN** a second team exists with its own id and folder
