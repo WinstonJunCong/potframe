@@ -42,8 +42,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # --locked: use exactly the dependency versions in Cargo.lock.
-      - run: cargo test --release --locked
+      # --locked: use exactly the dependency versions in Cargo.lock. The team tests set
+      # test-only settings, which a release build reads only with the test-hooks feature;
+      # the next step builds the shipped program without it.
+      - run: cargo test --release --locked ${{ matrix.program == 'potframe-team' && '--features test-hooks' || '' }}
       - run: cargo build --release --locked
       - name: Package
         run: |
