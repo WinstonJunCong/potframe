@@ -42,7 +42,7 @@ Out of scope: starting the agent at login or as a system service, a `stop` comma
 - `potframe-team`: new local channel and request handling in `run`, client paths in the other commands, a lock file. The polling in `reload_removals` goes away.
 - No new crate on Linux: tokio's `net` feature has the socket and the named pipe. On Windows, `windows-sys` (already in the build through tokio and Iroh) becomes a direct dependency for the access lists, the account's security id, the known-folder lookup and the drive check. `lock_down` on Windows switches from `icacls` to the same calls.
 - Users should stop `run` before updating to this version and update every copy; the README says so.
-- `rust-version = "1.89"` in each `Cargo.toml` (for `File::try_lock`).
+- A `rust-version` of at least 1.89 in each `Cargo.toml` (for `File::try_lock`; higher where a crate's dependencies need it).
 - New files in the data folder: `agent.lock`, which stays once made, and `agent.json` and on Linux `agent.sock` while the agent runs. On Windows, `moved.txt` in the old folder after the move.
 - A task fixes `add-multi-team`'s spec delta before archiving (it changes a `team-membership` requirement from the wrong file, under an old name).
 - Windows users' data folder moves to `%LOCALAPPDATA%\potframe` by itself on first start.

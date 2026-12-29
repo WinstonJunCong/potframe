@@ -75,6 +75,10 @@ jobs:
           $deps = & $dumpbin /dependents "target\release\${{ matrix.program }}.exe" | Out-String
           $deps
           if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "the .exe needs the Visual C++ runtime" }
+      # The data folder is this account's alone (add-team-agent task 1.9).
+      - name: Folder checks (Linux)
+        if: matrix.program == 'potframe-team' && runner.os == 'Linux'
+        run: bash ../.github/scripts/folder-checks.sh target/release/potframe-team
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.FILE }}
